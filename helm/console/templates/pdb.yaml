@@ -9,5 +9,5 @@ spec:
   maxUnavailable: 1
   selector:
     matchLabels:
-      {{- include "console.selectorLabels" . | nindent 6 }}
+      {{- include "console.podSelectorLabels" . | nindent 6 }}
 {{- end }}

@@ -12,7 +12,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "console.selectorLabels" . | nindent 8 }}
+        {{- include "console.podSelectorLabels" . | nindent 8 }}
       annotations:
         {{- /* Rendered config: without this the pods keep serving the config they
                started with, so a values change that only alters console.yaml
@@ -35,7 +35,7 @@ spec:
           whenUnsatisfiable: ScheduleAnyway
           labelSelector:
             matchLabels:
-              {{- include "console.selectorLabels" . | nindent 14 }}
+              {{- include "console.podSelectorLabels" . | nindent 14 }}
       containers:
         - name: console
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"

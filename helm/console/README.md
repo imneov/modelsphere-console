@@ -175,6 +175,8 @@ Then, in Console:
 
 ## Check and sign in
 
+The Console HTTP and metrics Services select Pods with `app.kubernetes.io/component=console`. The embedded ChartMuseum Service selects `app.kubernetes.io/component=chartmuseum`. On the first upgrade from a chart without the Console component label, the Console Services may have no ready endpoints until the updated Pods become ready.
+
 ```bash
 helm -n modelsphere status console
 kubectl -n modelsphere get pods,svc

@@ -7,7 +7,7 @@ metadata:
 spec:
   type: {{ .Values.service.type }}
   selector:
-    {{- include "console.selectorLabels" . | nindent 4 }}
+    {{- include "console.podSelectorLabels" . | nindent 4 }}
   ports:
     - name: http
       port: {{ .Values.service.port }}
@@ -29,7 +29,7 @@ metadata:
 spec:
   type: ClusterIP
   selector:
-    {{- include "console.selectorLabels" . | nindent 4 }}
+    {{- include "console.podSelectorLabels" . | nindent 4 }}
   ports:
     - name: metrics
       port: {{ .Values.metrics.port }}
