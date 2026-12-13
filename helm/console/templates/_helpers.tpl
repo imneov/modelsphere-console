@@ -22,6 +22,12 @@ app.kubernetes.io/name: {{ include "console.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
+{{- /* Keep the existing Deployment selector immutable across chart upgrades. */ -}}
+{{- define "console.podSelectorLabels" -}}
+{{ include "console.selectorLabels" . }}
+app.kubernetes.io/component: console
+{{- end -}}
+
 {{- define "console.serviceAccountName" -}}
 {{ include "console.fullname" . }}
 {{- end -}}

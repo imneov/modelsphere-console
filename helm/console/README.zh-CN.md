@@ -174,6 +174,8 @@ helm upgrade --install console oci://ghcr.io/modelsphere/charts/console \
 
 ## 检查和登录
 
+Console 入口和指标服务选择带有 `app.kubernetes.io/component=console` 的 Pod，内置 ChartMuseum 服务选择 `app.kubernetes.io/component=chartmuseum`。从缺少 Console 组件标签的旧版本首次升级时，新 Pod 就绪前，Console 服务可能短暂没有可用后端。
+
 ```bash
 helm -n modelsphere status console
 kubectl -n modelsphere get pods,svc
