@@ -33,7 +33,7 @@ export function Users() {
   const t = useT();
   const { me } = useAuth();
   const qc = useQueryClient();
-  const { data, isLoading, error, refetch } = useQuery({ queryKey: ["users"], queryFn: api.listUsers });
+  const { data, isFetching, error, refetch } = useQuery({ queryKey: ["users"], queryFn: api.listUsers });
   const [createOpen, setCreateOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [deleting, setDeleting] = useState<User | null>(null);
@@ -47,15 +47,14 @@ export function Users() {
   const rows = (data?.items ?? []).filter((u) => !query || u.name.toLowerCase().includes(query));
 
   const columns: ResourceColumn<User>[] = [
-    { key: "name", title: t("users.table.name"), hideable: false, render: (u) => <span className="font-medium">{u.name}</span> },
-    { key: "displayName", title: t("users.table.displayName"), render: (u) => u.displayName || "-" },
+    { key: "name", title: t("users.table.name"), width: 180, hideable: false, render: (u) => <span className="font-medium">{u.name}</span> },
+    { key: "displayName", title: t("users.table.displayName"), width: 160, render: (u) => u.displayName || "-" },
     { key: "email", title: t("users.table.email"), render: (u) => <span className="text-muted-foreground">{u.email || "-"}</span> },
     { key: "groups", title: t("users.table.groups"), render: (u) => (u.groups?.length ? u.groups.join(", ") : "-") },
     {
       key: "state",
       title: t("users.table.state"),
-      width: 100,
-      align: "center",
+      width: 96,
       render: (u) => {
         const s = stateBadge[u.state || "Active"] ?? stateBadge.Active;
         return <Badge variant={s.variant}>{t(s.labelKey)}</Badge>;
@@ -81,7 +80,7 @@ export function Users() {
           height="fill"
           toolbarLayout="inline"
           data={rows}
-          loading={isLoading}
+          loading={isFetching}
           error={error}
           onRetry={() => void refetch()}
           rowKey="name"

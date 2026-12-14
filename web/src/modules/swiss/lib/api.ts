@@ -25,6 +25,22 @@ export interface ClusterInfo {
   // The other swissd instances this site knows about, from its profile.
   sites?: Site[];
   warnings?: string[];
+  // Absent from a swissd that predates the LLMService backend.
+  llmservice?: LLMServiceInfo;
+}
+
+// How a release is stored: helm keeps the plan in a ConfigMap beside a release
+// swissd installs; llmsvc is an LLMService that llm-operator installs.
+export type ApplyWith = "helm" | "llmsvc";
+
+export interface LLMServiceInfo {
+  // The CRD is served (discovery, not operator readiness).
+  served: boolean;
+  // An install may name llmsvc: served, and swissd is not known to lack the grant.
+  available?: boolean;
+  // The site profile's applyWith, and what an install naming none gets.
+  applyWith: ApplyWith;
+  newInstalls: ApplyWith;
 }
 
 // One selectable catalog. source is its location as a plan records it, which
@@ -37,6 +53,9 @@ export interface CatalogInfo {
   ref?: string;
   // The catalog a page opens in when none is named.
   default?: boolean;
+  // The index's schema, else the profile's schemaVersion. Absent when neither
+  // says, and from a swissd that predates it.
+  schema?: CatalogSchema;
 }
 
 // One other swissd, by name and address. The url is where a browser goes; no
@@ -46,12 +65,25 @@ export interface Site {
   url: string;
 }
 
+export type CanaryState = "standalone" | "referenced" | "owned";
+
+export interface ServiceOwner {
+  apiVersion: string;
+  kind: string;
+  namespace: string;
+  name: string;
+  uid: string;
+  // Owner reference and UID labels agree; this does not assert the parent still exists.
+  verified: boolean;
+}
+
 export interface Deployment {
   release: string;
   namespace: string;
   chart?: string;
   status?: string;
-  revision: number;
+  // Missing while a helm release is uninstalling: the release record is already gone.
+  revision?: number;
   updated?: string;
   model?: string;
   variant?: string;
@@ -60,11 +92,22 @@ export interface Deployment {
   // longer lists it.
   catalog?: string;
   version?: string;
+  // "uninstalling" after helm has dropped the release but pods remain, or while
+  // an LLMService has a deletionTimestamp. The row leaves the list once they are gone.
   phase?: string;
   drift?: string;
   // The path the entrypoint publishes this release on. Absent when the plan
   // names no route.
   route?: string;
+  backend?: ApplyWith;
+  canaryState?: CanaryState;
+  uid?: string;
+  assignedTo?: ServiceAssignment;
+  managedBy?: ServiceOwner;
+  // An LLMService swiss did not write.
+  external?: boolean;
+  // An LLMService swiss wrote was edited outside swiss.
+  editedInPlace?: boolean;
 }
 
 export interface DeploymentsResponse {
@@ -95,43 +138,58 @@ export interface Requires {
   rdma?: boolean;
 }
 
-export interface IndexVariant {
+export interface Input {
+  // kyaml-style path. A field-only key is dotted (storageKVOffload.mooncake.master);
+  // a bracket or a bare number selects a list item.
+  key: string;
+  title: string;
+  description?: string;
+  // Unset is string.
+  type?: "string" | "integer" | "boolean";
+  // Matches a whole string answer.
+  pattern?: string;
+  // The field's placeholder; never a real value.
+  example: string | number | boolean;
+  // swissd's answer when the site profile has none.
+  default?: string | number | boolean;
+  // String inputs only. One {value}; the chart stores the filled template.
+  patcher?: string;
+}
+
+// v1 is the legacy schema: read-only, and still what a catalog with no
+// schemaVersion reads. v2 is the one new catalogs publish.
+export type CatalogSchema = "v1" | "v2";
+
+// One variant as its catalog lists it now, at its pin: on v2 each variant file
+// has its own version and digest, on v1 every variant shares its entry's.
+export interface ModelVariant {
   id: string;
+  version: string;
+  digest: string;
   engine: string;
   default?: boolean;
   description?: string;
   link?: string;
   chart: Chart;
   requires: Requires;
-}
-
-export interface IndexVersion {
-  version: string;
-  path: string;
-  digest: string;
-  variants: IndexVariant[];
-}
-
-export interface IndexModel {
-  name: string;
-  displayName?: string;
-  description?: string;
-  family?: string;
-  tags?: string[];
-  // true, or the reason as a string. Existing deploys still resolve it.
+  // v2 only.
+  servedName?: string;
   deprecated?: boolean | string;
-  tuning?: Tuning[];
-  source: { hf: string; revision?: string; sizeGiB?: number };
-  latest: string;
-  versions: IndexVersion[];
+  replaces?: string;
 }
 
-// A measured result from metadata.yaml: a tuned variant against a baseline, in
-// one version. Display only, and not checked by swissd -- ids may dangle.
+// A variant at a version. Version is absent when the catalog recorded none.
+export interface VariantRef {
+  id: string;
+  version?: string;
+}
+
+// A measured result from metadata.yaml: a tuned variant against a baseline,
+// each at the version it was measured at. Display only, and not checked by
+// swissd -- ids may dangle.
 export interface Tuning {
-  version: string;
-  baseline: string;
-  optimized: string;
+  baseline: VariantRef;
+  optimized: VariantRef;
   // The headline: percent gained on the tuning benchmark, 44 meaning +44%.
   uplift?: number;
   // Every workload the benchmark ran, when it ran more than one.
@@ -140,32 +198,72 @@ export interface Tuning {
   report?: string;
 }
 
+// A model as its index lists it now, the same for either schema.
+export interface CatalogModel {
+  name: string;
+  displayName?: string;
+  description?: string;
+  family?: string;
+  tags?: string[];
+  // true, or the reason as a string. Existing deploys still resolve it.
+  deprecated?: boolean | string;
+  source: { hf: string; revision?: string; sizeGiB?: number };
+  defaultVariant: string;
+  variants: ModelVariant[];
+  tuning?: Tuning[];
+}
+
 export interface CatalogResponse {
   name: string;
   ref: string;
   source: string;
-  // site is where the catalog's own site is published, perf reports included.
-  index: { apiVersion: string; site?: string; count: number; models: IndexModel[] };
+  schema: CatalogSchema;
+  // Where the catalog's own site is published, perf reports included.
+  site?: string;
+  models: CatalogModel[];
 }
 
-export interface Variant extends IndexVariant {
+// A variant as a deploy composes it, values and image included, at the pin it
+// is composed at.
+export interface Variant extends Omit<ModelVariant, "servedName" | "deprecated" | "replaces"> {
+  servedName: string;
   image?: { repository: string; tag: string; digest?: string };
+  // The chart values every deploy must answer.
+  inputs?: Input[];
   values?: Record<string, unknown>;
 }
 
-export interface Entry {
-  apiVersion: string;
-  name: string;
+export interface ModelResponse {
+  ref: string;
+  schema: CatalogSchema;
+  model: CatalogModel;
+  variant: Variant;
+  // What the site's template resolves to for this model, so a form can show
+  // the real default rather than describe the template.
+  localPath?: string;
+  pathTemplate?: string;
+  // Each variant's image after the site's mirror rewrite, by variant id, so the
+  // form can offer that rewrite as a choice.
+  imageRepository?: Record<string, string>;
+}
+
+// One published version of a variant. Commit, releaseDate and subject are v2's.
+export interface CatalogRevision {
   version: string;
-  digest?: string;
-  servedName?: string;
-  displayName?: string;
-  description?: string;
-  family?: string;
-  license?: string;
-  tags?: string[];
-  source: { hf: string; revision?: string; sizeGiB?: number };
-  variants: Variant[];
+  digest: string;
+  releaseDate?: string;
+  commit?: string;
+  subject?: string;
+  // The one the index lists now.
+  current?: boolean;
+}
+
+export interface HistoryResponse {
+  ref: string;
+  schema: CatalogSchema;
+  model: string;
+  variant: string;
+  revisions: CatalogRevision[];
 }
 
 export interface Run {
@@ -216,12 +314,50 @@ export interface RouteAuth {
   headers?: Record<string, string>;
 }
 
+// One GPU resource the site's nodes advertise. A vendor's first entry is its
+// default resource.
+export interface GPUSpec {
+  vendor: string;
+  resource: string;
+  // The node label telling products apart under resource.
+  labelKey: string;
+  // Label values that also name a product; the product's own name always does.
+  products?: { product: string; values?: string[] }[];
+}
+
+// Only resource is needed: without labelKey every node with it reads as
+// unlabelled, and vendor plays no part in reading nodes.
+export type GPUScanRequest = Pick<GPUSpec, "resource"> & Partial<Pick<GPUSpec, "labelKey" | "products">>;
+
+// What one nodes.gpus entry, saved or not, reads on the cluster's nodes.
+export interface GPUScan {
+  resource: string;
+  nodes: number;
+  gpus: number;
+  // The entry's own products first, even with no node; names: every label
+  // value naming the product -- itself, then its values -- with its nodes.
+  products: { product: string; nodes: number; gpus: number; names: { name: string; nodes: number; gpus: number }[] }[];
+  unlabelled: { nodes: number; gpus: number };
+}
+
+export interface Preset {
+  description?: string;
+  values?: Record<string, unknown>;
+}
+
+// One site answer. A list entry, so a key like volumes.[name=x].path is a plain string.
+export interface SiteInput {
+  key: string;
+  value: string | number | boolean;
+}
+
 export interface SiteProfile {
   name: string;
   namespace?: string;
   // The catalogs this site deploys from. Set here they win over swissd's config
   // file; empty falls back to it.
-  catalogs?: { name: string; url: string; default?: boolean }[];
+  // schemaVersion unset reads v1.
+  catalogs?: { name: string; url: string; schemaVersion?: CatalogSchema; default?: boolean }[];
   // The single-catalog spelling from before the list, read as one catalog
   // named "default". The form rewrites it as catalogs.
   catalog?: string;
@@ -237,7 +373,12 @@ export interface SiteProfile {
     sloTokenKey?: string;
     serverHeaders?: Record<string, string>;
   };
+  // swissd's PD slice autoscaler. Unset sync is 60s; unset defer is 600s, and
+  // 0 defers indefinitely, so it is not the same as unset.
+  pdScale?: { syncPeriodSeconds?: number; deferTimeoutSeconds?: number };
   route?: {
+    // modelRoute.enabled for every deploy here, above the catalog. Unset is off.
+    enabled?: boolean;
     // The public base URL openresty is served on; a model's URL is
     // <gateway>/<route>. Display only -- no check calls it.
     gateway?: string;
@@ -249,7 +390,20 @@ export interface SiteProfile {
     auth?: RouteAuth;
   };
   schedule?: { priorityClassName?: string; schedulerName?: string };
-  nodes?: { gpusPerNode?: number };
+  // The site's preferences, beneath the catalog: a variant overrides them.
+  // features unset is on (featureOn).
+  defaults?: { features?: { cart?: boolean; serviceMonitor?: boolean; sloRequirement?: boolean; scaler?: boolean } };
+  // Answers a variant's inputs by key, each key once; strings take pathTemplate's placeholders.
+  inputs?: SiteInput[];
+  // Named values a deploy may pick one of; the console merges it into the form layer.
+  presets?: Record<string, Preset>;
+  nodes?: {
+    gpusPerNode?: number;
+    // Required by swissd; [] is a site without GPUs.
+    gpus?: GPUSpec[];
+    // Ignored by swissd since nodes.gpus, though still served and saved.
+    gpuProductAliases?: Record<string, string[]>;
+  };
   sites?: Site[];
   extra?: Record<string, unknown>;
 }
@@ -357,9 +511,13 @@ export interface Session {
   authenticated: boolean;
   user?: string;
   expiresAt?: string;
-  // Absent until authenticated: whether the site profile has been written yet.
-  // A fresh install has none, and the first login lands on the setup page.
+  // Absent until authenticated: whether the site profile is stored and parses,
+  // so swissd can compose against it.
   initialized?: boolean;
+  // Whether setup has run: a profile is stored, parsing or not. False only when
+  // swissd found none, which is the one state the setup page is for. Absent
+  // from a swissd older than the field.
+  setUp?: boolean;
   // This swissd runs with no login at all.
   authDisabled?: boolean;
 }
@@ -381,23 +539,20 @@ export const api = {
   // may be left out.
   catalog: (catalog?: string) =>
     get<CatalogResponse>("/api/catalog" + (catalog ? `?catalog=${encodeURIComponent(catalog)}` : "")),
-  model: (name: string, version?: string, catalog?: string) =>
-    // localPath is what the site's template resolves to for this model, so a
-    // form can show the real default rather than describe the template.
-    // imageRepository is each variant's image after the site's mirror rewrite,
-    // by variant id, so the form can offer that rewrite as a choice.
-    get<{
-      ref: string;
-      entry: Entry;
-      localPath?: string;
-      pathTemplate?: string;
-      imageRepository?: Record<string, string>;
-    }>(`/api/catalog/${encodeURIComponent(name)}` + query({ version, catalog })),
+  // A model and one variant of it resolved: the default unless one is named,
+  // at its current version unless one is named.
+  model: (name: string, opts: { catalog?: string; variant?: string; version?: string } = {}) =>
+    get<ModelResponse>(`/api/catalog/${encodeURIComponent(name)}` + query(opts)),
+  // A variant's published versions, newest first; the default's unless one is named.
+  history: (name: string, opts: { catalog?: string; variant?: string } = {}) =>
+    get<HistoryResponse>(`/api/catalog/${encodeURIComponent(name)}/history` + query(opts)),
   // The chart versions a variant's chart.version allows, newest first. A pinned
   // variant has its one; a range lists the chart repository, which can fail.
   chartVersions: (name: string, opts: { catalog?: string; version?: string; variant?: string }) =>
     get<ChartVersions>(`/api/catalog/${encodeURIComponent(name)}/chart-versions` + query(opts)),
   nodes: () => get<NodesResponse>("/api/nodes"),
+  // Lists every node: call it on request, never on a timer.
+  scanNodeGPUs: (g: GPUScanRequest) => post<GPUScan>("/api/nodes/gpus", g),
   profile: () => get<ProfileResponse>("/api/profile"),
   runs: (f: RunFilter = {}) => {
     const q = new URLSearchParams();
@@ -415,6 +570,10 @@ export const api = {
   objects: (ns: string, release: string) =>
     get<ReleaseObjects>(
       `/api/releases/${encodeURIComponent(ns)}/${encodeURIComponent(release)}/objects`,
+    ),
+  autoscaling: (ns: string, release: string) =>
+    get<AutoscaleState>(
+      `/api/releases/${encodeURIComponent(ns)}/${encodeURIComponent(release)}/autoscaling`,
     ),
   revisions: (ns: string, release: string) =>
     get<RevisionsResponse>(
@@ -470,6 +629,9 @@ export interface Plan {
     version?: string;
     digest?: string;
     variant: string;
+    // "v2" when composed from a v2 catalog, whose version and digest pin one
+    // variant file. Absent on v1.
+    schema?: CatalogSchema;
   };
   chart: { name: string; version: string; repo?: string; path?: string };
   engine: string;
@@ -482,6 +644,11 @@ export interface Plan {
   layers: Record<string, Record<string, unknown>>;
   helmfile?: string;
   hash: string;
+  // What compose accepted but a person should see, such as a forced GPU product.
+  warnings?: string[];
+  // Client-owned annotations swiss stores beside the plan. Omitted when empty.
+  // On an upgrade, leaving the field out keeps the previous ones; {} clears them.
+  additionalAnnotations?: Record<string, string>;
 }
 
 export interface DiffResult {
@@ -502,6 +669,7 @@ export interface ApplyResult {
 }
 
 export interface PlanRequest {
+  reuseSource?: boolean;
   // The configured catalog to compose from. An upgrade naming none stays on its
   // own; naming another moves it there, if the model there is the same one.
   catalog?: string;
@@ -514,16 +682,41 @@ export interface PlanRequest {
   serviceId?: string;
   localPath?: string;
   gpuProducts?: string[];
+  // Accepts gpuProducts the variant does not list, provided each is on this
+  // cluster under the variant's vendor. The plan then carries a warning.
+  forceGpuProducts?: boolean;
+  // The resource picked among the vendor's; empty lets swissd pick.
+  gpuResource?: string;
   overrides?: Record<string, unknown>;
   overridesYAML?: string;
   editsYAML?: string;
-  // Composed into the plan as helmfile's createNamespace, on top of the site
-  // profile's own setting. helm creates the namespace; this is the plan saying
-  // it may.
+
+  /**
+   * @deprecated
+   * Composed into the plan as helmfile's createNamespace. Deprecated for
+   * applyFlags.createNamespace on the install, and sent beside it: a swissd
+   * older than applyFlags reads only this.
+   */
   createNamespace?: boolean;
   // Must fall in the variant's chart.version. Empty keeps a running release's
   // chart while in range, else takes the newest.
   chartVersion?: string;
+  // See Plan.additionalAnnotations. On an upgrade, omit to keep, {} to clear.
+  additionalAnnotations?: Record<string, string>;
+}
+
+// Choices for one diff, install or apply. swissd never stores them, so an
+// upgrade that needs one asks again. An endpoint takes the ones that mean
+// something to it: createNamespace only on an install, forceConflicts not on a
+// diff.
+export interface ApplyFlags {
+  // helm skips the chart's values.schema.json.
+  skipSchemaValidation?: boolean;
+  // Take the fields a hand kubectl edit left another manager owning. Sent, it
+  // overrides the apply's deprecated forceConflicts.
+  forceConflicts?: boolean;
+  // The install creates the release's namespace.
+  createNamespace?: boolean;
 }
 
 export interface Pod {
@@ -573,6 +766,19 @@ export interface ReleaseStatus {
   // Written beside the release on every apply. The only thing that can say an
   // apply was started and never finished -- helm reports the last one that did.
   planStatus?: PlanStatus;
+  // Set when swiss manages the release; it never changes after install.
+  backend?: ApplyWith;
+  canaryState?: CanaryState;
+  uid?: string;
+  assignedTo?: ServiceAssignment;
+  managedBy?: ServiceOwner;
+  // An LLMService swiss did not write.
+  external?: boolean;
+  // An LLMService swiss wrote was edited outside swiss.
+  editedInPlace?: boolean;
+  // Present on the llmsvc backend. phase is "uninstalling" while the LLMService
+  // has a deletionTimestamp. Absent on helm and on an older swissd.
+  llmservice?: { phase?: string };
 }
 
 export interface ObjectRef {
@@ -608,6 +814,35 @@ export interface ObjectResult {
 
 export interface ReleaseObjects {
   objects: ObjectResult[];
+}
+
+// swissd's PD slice autoscaler, its last pass for one release. Temporary: PD
+// mode only, and the endpoint is due to be removed.
+export interface AutoscaleState {
+  namespace: string;
+  release: string;
+  // The plan is disaggregated and its form SLO is on.
+  enabled: boolean;
+  // DisaggregatedSet slices the loop saw.
+  current: number;
+  // The decision's slices, as given. Absent on a hold.
+  want?: number;
+  // decision-gen's slice count.
+  decision?: number;
+  noDecision?: boolean;
+  // Absent until this swissd has evaluated the release.
+  outcome?: "scaled-up" | "scaled-down" | "unchanged" | "no-decision" | "held" | "error";
+  hold?: string;
+  error?: string;
+  lastEvaluated?: string;
+  lastScaled?: string;
+  // Engines per slice, when decision-gen's row carries shape.pd. want is absent on a hold.
+  pd?: { current?: AutoscaleEngines; want?: AutoscaleEngines; decision?: AutoscaleEngines };
+}
+
+export interface AutoscaleEngines {
+  prefill: number;
+  decode: number;
 }
 
 // routing.modelsphere.dev ModelRoute: autoconfig keeps openresty's peers and
@@ -826,19 +1061,27 @@ async function del<T>(path: string): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+// What an install hands helm, as YAML: the chart's values.yaml verbatim, and
+// swiss's layers merged over it, a null deleting that default.
+export interface HelmValues {
+  defaults: string;
+  overrides: string;
+}
+
 export const deployApi = {
   plan: (req: PlanRequest) => post<Plan>("/api/plans", req),
-  diff: (req: PlanRequest | { planHash: string }) => post<DiffResult>("/api/diff", req),
+  // v2 compose's dry run: nothing is stored.
+  helmValues: (req: PlanRequest) =>
+    post<{ helmValues: HelmValues }>("/api/v2/compose?dryRun=true&dumpHelmValues=true", req).then((r) => r.helmValues),
+  diff: (req: (PlanRequest | { planHash: string }) & { applyFlags?: ApplyFlags }) => post<DiffResult>("/api/diff", req),
   // expectRevision is the optimistic lock a diff computed. It is left out when
   // no diff was run, and the server reads a missing revision as asserting
   // nothing rather than as revision zero.
-  // forceConflicts is per apply and never stored in the plan: it says "take the
-  // fields a hand kubectl edit left another manager owning", which is a
-  // decision about this one upgrade rather than about the release.
-  apply: (planHash: string, expectRevision?: number, note?: string, forceConflicts?: boolean) =>
-    post<ApplyResult>("/api/apply", { planHash, expectRevision, note, forceConflicts }),
-  install: (planHash: string, note?: string) =>
-    post<ApplyResult>("/api/install", { planHash, note }),
+  // forceConflicts defaults to applyFlags.forceConflicts, for a swissd older than applyFlags.
+  apply: (planHash: string, expectRevision?: number, note?: string, applyFlags?: ApplyFlags, /** @deprecated applyFlags.forceConflicts */ forceConflicts = applyFlags?.forceConflicts) =>
+    post<ApplyResult>("/api/apply", { planHash, expectRevision, note, forceConflicts, applyFlags }),
+  install: (planHash: string, note?: string, applyWith?: ApplyWith, applyFlags?: ApplyFlags) =>
+    post<ApplyResult>("/api/install", { planHash, note, applyWith, applyFlags }),
   probe: (ns: string, release: string, auth: EntrypointAuth = {}) =>
     post<ProbeResult>(
       `/api/releases/${encodeURIComponent(ns)}/${encodeURIComponent(release)}/probe`,
@@ -853,10 +1096,10 @@ export const deployApi = {
     ),
   // Optional, like every diff here. It carries back the live revision it saw,
   // which is what the rollback then asserts has not moved.
-  diffRevision: (ns: string, release: string, toRevision: number) =>
+  diffRevision: (ns: string, release: string, toRevision: number, applyFlags?: ApplyFlags) =>
     post<RevisionDiff>(
       `/api/releases/${encodeURIComponent(ns)}/${encodeURIComponent(release)}/revisions/${toRevision}/diff`,
-      {},
+      { applyFlags },
     ),
   // expectRevision is what the page was showing. A rollback runs when something
   // is already wrong, which is when a second operator is most likely to be
@@ -867,10 +1110,11 @@ export const deployApi = {
     toRevision: number,
     expectRevision: number,
     note?: string,
+    applyFlags?: ApplyFlags,
   ) =>
     post<ApplyResult>(
       `/api/releases/${encodeURIComponent(ns)}/${encodeURIComponent(release)}/rollback`,
-      { toRevision, expectRevision, note },
+      { toRevision, expectRevision, note, applyFlags },
     ),
   uninstall: (ns: string, release: string) =>
     del<UninstallResult>(`/api/releases/${encodeURIComponent(ns)}/${encodeURIComponent(release)}`),
@@ -926,4 +1170,10 @@ export interface SLOEdit {
   maximumDeployment?: SLOBound;
   ttft?: SLOSection;
   otps?: SLOSection;
+}
+
+export interface ServiceAssignment extends Omit<ServiceOwner, "verified"> {
+  role: "production" | "arm";
+  arm?: string;
+  verified: boolean;
 }

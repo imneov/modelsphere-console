@@ -1,4 +1,5 @@
 import type {
+  AutoscaleState,
   Deployment,
   LLMScalerSpec,
   LLMScalerStatus,
@@ -11,6 +12,9 @@ import type {
   Revision,
   Run,
 } from "@swiss/lib/api";
+import { isUninstalling, rowPhase } from "@swiss/lib/phase";
+import { layersOf } from "@swiss/components/Provenance";
+import { enginesMove, scalerFailing, scalerHold } from "@swiss/lib/scaler";
 
 export type Tone = "success" | "info" | "warning" | "error" | "muted";
 
@@ -22,15 +26,19 @@ export interface State {
 
 // A list row has no pod counts: those cost a status read per row.
 export function rowState(d: Pick<Deployment, "status" | "phase">): State {
-  if (d.phase === "failed" || d.status === "failed") return { key: "failed", tone: "error" };
-  if (d.phase === "applying" || d.status?.startsWith("pending")) return { key: "applying", tone: "info" };
-  if (d.status === "uninstalling") return { key: "uninstalling", tone: "warning" };
+  // Ahead of failed and applying: a helm row can already have no release status
+  // while its pods are still terminating.
+  if (isUninstalling(d)) return { key: "uninstalling", tone: "warning" };
+  const phase = rowPhase(d.phase);
+  if (phase === "failed" || d.status === "failed") return { key: "failed", tone: "error" };
+  if (phase === "applying" || d.status?.startsWith("pending")) return { key: "applying", tone: "info" };
   if (d.status === "deployed") return { key: "applied", tone: "success" };
   if (!d.status) return { key: "unknown", tone: "muted" };
   return { key: "other", tone: "muted", raw: d.status };
 }
 
 export function releaseState(s: ReleaseStatus): State {
+  if (isUninstalling(s)) return { key: "uninstalling", tone: "warning" };
   const p = s.planStatus;
   if (!s.exists && !p) return { key: "notInstalled", tone: "muted" };
   if (p?.phase === "failed" || s.helmStatus === "failed") return { key: "failed", tone: "error" };
@@ -48,7 +56,7 @@ export function stalled(s: Pick<ReleaseStatus, "pods">): boolean {
   return s.pods.some((p) => !p.ready && p.ageSeconds > STALL_SECONDS);
 }
 
-export const TABS = ["overview", "instances", "logs", "events", "resources", "check", "versions", "runs", "plan"] as const;
+export const TABS = ["overview", "instances", "logs", "events", "resources", "check", "versions", "plan"] as const;
 export type Tab = (typeof TABS)[number];
 
 export function visibleTabs(opts: { plan: boolean }): Tab[] {
@@ -61,9 +69,16 @@ export function parseTab(raw: string | null, visible: readonly Tab[]): Tab {
 
 // Copied from swiss's DeploymentDetail, where it is not exported.
 export function sloEnabled(plan?: Plan): boolean {
-  const raw = plan?.layers?.form?.sloRequirement;
-  if (!raw || typeof raw !== "object") return false;
-  return (raw as { enabled?: boolean }).enabled === true;
+  if (!plan) return false;
+  const raw = plan.layers?.form?.sloRequirement;
+  if (raw && typeof raw === "object" && (raw as { enabled?: boolean }).enabled === true) return true;
+  let routeSLO: boolean | undefined;
+  for (const layer of layersOf(plan)) {
+    const slo = (plan.layers[layer] as { modelRoute?: { slo?: { enabled?: boolean } | null } } | undefined)?.modelRoute?.slo;
+    if (slo === null) routeSLO = false;
+    else if (slo && typeof slo.enabled === "boolean") routeSLO = slo.enabled;
+  }
+  return routeSLO === true;
 }
 
 // Why editing the SLO is greyed out, or undefined when it can be edited: swiss's
@@ -78,6 +93,14 @@ export function detailPath(release: string, namespace: string, tab?: Tab): strin
   const q = new URLSearchParams({ namespace });
   if (tab && tab !== "overview") q.set("tab", tab);
   return `${encodeURIComponent(release)}/details?${q}`;
+}
+
+export function runsPath(release?: string, namespace?: string): string {
+  const q = new URLSearchParams();
+  if (namespace) q.set("namespace", namespace);
+  if (release) q.set("release", release);
+  const qs = q.toString();
+  return qs ? `runs?${qs}` : "runs";
 }
 
 export function modelLine(m: { model?: string; version?: string; variant?: string }): string {
@@ -104,7 +127,7 @@ export function revisionRows(revisions: Revision[], runs: Run[]): RevisionRow[] 
 
 export type StepState = "ok" | "wait" | "bad" | "off";
 export interface Step {
-  key: "applied" | "pods" | "route" | "scaler";
+  key: "applied" | "pods" | "route" | "scaler" | "pdScale";
   state: StepState;
   detail: string;
   params?: Record<string, string | number>;
@@ -114,25 +137,30 @@ type Picked<Spec, Status> = { result?: ObjectResult; spec?: Spec; status?: Statu
 
 // From swiss's DeploymentDetail, where these are private. objectsUnreadable: an
 // older swissd has no /objects, and then the route and scaler are unknown, not absent.
+// autoscale: a PD release has no LLMScaler; its last step is swissd's own pass, read from
+// /autoscaling rather than /objects.
 export function installSteps(
   s: ReleaseStatus,
   route: Picked<ModelRouteSpec, ModelRouteStatus>,
   scaler: Picked<LLMScalerSpec, LLMScalerStatus>,
   objectsUnreadable = false,
+  autoscale?: AutoscaleState,
 ): Step[] {
+  const pd = autoscale?.enabled ? pdScaleStep(autoscale) : undefined;
   if (objectsUnreadable) {
     return [
       appliedStep(s, s.planStatus),
       podsStep(s),
       { key: "route", state: "wait", detail: "unreadable" },
-      { key: "scaler", state: "wait", detail: "unreadable" },
+      pd ?? { key: "scaler", state: "wait", detail: "unreadable" },
     ];
   }
-  return [appliedStep(s, s.planStatus), podsStep(s), routeStep(route), scalerStep(scaler)];
+  return [appliedStep(s, s.planStatus), podsStep(s), routeStep(route), pd ?? scalerStep(scaler)];
 }
 
 function appliedStep(s: ReleaseStatus, p?: PlanStatus): Step {
   const key = "applied";
+  if (isUninstalling(s)) return { key, state: "wait", detail: "uninstalling" };
   if (p?.phase === "failed" || s.helmStatus === "failed") return { key, state: "bad", detail: "failed" };
   if (p?.phase === "applying" || s.helmStatus?.startsWith("pending")) return { key, state: "wait", detail: "applying" };
   if (s.exists) return { key, state: "ok", detail: "revision", params: { n: s.revision } };
@@ -159,13 +187,37 @@ function scalerStep({ result, status }: Picked<LLMScalerSpec, LLMScalerStatus>):
   if (!result) return { key, state: "off", detail: "none" };
   if (result.error) return { key, state: "wait", detail: "unreadable" };
   if (result.missing) return { key, state: "bad", detail: "deleted" };
-  const failing = status?.conditions?.find((c) => c.status === "False");
-  if (failing) return { key, state: "bad", detail: "failing", params: { reason: failing.reason || failing.type } };
+  const failing = scalerFailing(status?.conditions);
+  if (failing) {
+    const reason = failing.reason || failing.type;
+    if (failing.message) return { key, state: "bad", detail: "failingMessage", params: { reason, message: failing.message } };
+    return { key, state: "bad", detail: "failing", params: { reason } };
+  }
+
   const cur = status?.currentReplicas;
   const want = status?.desiredReplicas;
   if (cur === undefined) return { key, state: "wait", detail: "noDecision" };
-  if (want !== undefined && want !== cur) return { key, state: "wait", detail: "scaling", params: { cur, want } };
+  if (want !== undefined && want !== cur && !scalerHold(status?.conditions))
+    return { key, state: "wait", detail: "scaling", params: { cur, want } };
   return { key, state: "ok", detail: "steady", params: { n: cur } };
+}
+
+function pdScaleStep(st: AutoscaleState): Step {
+  const key = "pdScale";
+  switch (st.outcome) {
+    case undefined:
+      return { key, state: "wait", detail: "notEvaluated" };
+    case "error":
+      return st.error ? { key, state: "bad", detail: "error", params: { error: st.error } } : { key, state: "bad", detail: "failed" };
+    case "no-decision":
+      return { key, state: "wait", detail: "noDecision" };
+    case "held":
+      return st.hold ? { key, state: "wait", detail: "held", params: { n: st.current, hold: st.hold } } : { key, state: "wait", detail: "heldBare", params: { n: st.current } };
+  }
+  if (st.want !== undefined && st.want !== st.current) return { key, state: "wait", detail: "scaling", params: { cur: st.current, want: st.want } };
+  const move = enginesMove(st);
+  if (move) return { key, state: "wait", detail: "scalingEngines", params: move };
+  return { key, state: "ok", detail: "steady", params: { n: st.current } };
 }
 
 export function age(seconds: number): string {

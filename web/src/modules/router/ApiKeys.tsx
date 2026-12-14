@@ -40,7 +40,7 @@ const MAX_MODEL_BADGES = 3;
 export function ApiKeys() {
   const t = useT();
   const qc = useQueryClient();
-  const { data, isLoading, error, refetch } = useQuery({ queryKey: ["router", "apikeys"], queryFn: api.listKeys });
+  const { data, isFetching, error, refetch } = useQuery({ queryKey: ["router", "apikeys"], queryFn: api.listKeys });
   const [createOpen, setCreateOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [deleting, setDeleting] = useState<ApiKey | null>(null);
@@ -65,7 +65,7 @@ export function ApiKeys() {
         </div>
       ),
     },
-    { key: "maskedValue", title: t("apiKeys.table.key"), width: 120, render: (k) => <span className="font-mono text-sm">{k.maskedValue}</span> },
+    { key: "maskedValue", title: t("apiKeys.table.key"), width: 140, render: (k) => <span className="font-mono text-sm">{k.maskedValue}</span> },
     {
       key: "models",
       title: t("apiKeys.table.models"),
@@ -86,7 +86,7 @@ export function ApiKeys() {
     {
       key: "expiresAt",
       title: t("apiKeys.table.expiresAt"),
-      width: 240,
+      width: 236,
       render: (k) => (
         <div className="flex items-center gap-2 whitespace-nowrap">
           <span>{k.expiresAt ? formatDateTime(k.expiresAt) : t("apiKeys.neverExpires")}</span>
@@ -94,8 +94,8 @@ export function ApiKeys() {
         </div>
       ),
     },
-    { key: "createdBy", title: t("apiKeys.table.createdBy"), width: 100 },
-    { key: "createdAt", title: t("apiKeys.table.createdAt"), width: 160, render: (k) => formatDateTime(k.createdAt) },
+    { key: "createdBy", title: t("apiKeys.table.createdBy"), width: 108 },
+    { key: "createdAt", title: t("apiKeys.table.createdAt"), width: 170, render: (k) => formatDateTime(k.createdAt) },
   ];
 
   const rowActions: ResourceRowAction<ApiKey>[] = [{ key: "delete", label: t("common:actions.delete"), danger: true, onClick: setDeleting }];
@@ -109,7 +109,7 @@ export function ApiKeys() {
           height="fill"
           toolbarLayout="inline"
           data={rows}
-          loading={isLoading}
+          loading={isFetching}
           error={error}
           onRetry={() => void refetch()}
           rowKey="id"

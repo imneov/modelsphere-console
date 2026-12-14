@@ -57,7 +57,7 @@ jobs:
           image="ghcr.io/$owner/console"
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             version=${GITHUB_REF#refs/tags/}
-            if [ "$version" != "$app" ]; then
+            if [ "${version%%-*}" != "$app" ]; then
               echo "tag $version, but helm/console/Chart.yaml appVersion is $app" >&2
               exit 1
             fi
@@ -100,7 +100,7 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: ${{ env.PUSH == 'true' }}
           tags: ${{ steps.v.outputs.tags }}
           labels: |

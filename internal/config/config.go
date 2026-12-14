@@ -11,10 +11,12 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -22,10 +24,26 @@ import (
 type Config struct {
 	Cluster  Cluster   `yaml:"cluster,omitempty"`
 	Server   Server    `yaml:"server,omitempty"`
+	Platform Platform  `yaml:"platform,omitempty"`
 	Backends []Backend `yaml:"backends,omitempty"`
 	Router   Router    `yaml:"router,omitempty"`
 
 	Origin string `yaml:"-"`
+}
+
+// Platform configures in-cluster stack and plugin management executed by Console.
+type Platform struct {
+	Namespace          string `yaml:"namespace,omitempty"`
+	ReleaseName        string `yaml:"releaseName,omitempty"`
+	ChartMuseumURL     string `yaml:"chartMuseumURL,omitempty"`
+	InferenceNamespace string `yaml:"inferenceNamespace,omitempty"`
+	HelmPath           string `yaml:"helmPath,omitempty"`
+}
+
+// ConfiguredBackends returns the declared backends as a copy, so callers can
+// append plugin routes from the cluster without mutating the loaded config.
+func (c *Config) ConfiguredBackends() []Backend {
+	return append([]Backend(nil), c.Backends...)
 }
 
 // Router is /v1, the endpoint programs call models through with API keys admins
@@ -107,6 +125,17 @@ type Backend struct {
 	// names, so a cluster that keeps the console and the gateway in one
 	// namespace can still take a copied key through a Secret volume.
 	APIKeyEnv string `yaml:"apiKeyEnv,omitempty"`
+	// WritePermission is an optional permission required in addition to backend update access.
+	WritePermission string              `yaml:"writePermission,omitempty"`
+	AccessRules     []BackendAccessRule `yaml:"accessRules,omitempty"`
+}
+
+// BackendAccessRule overrides authorization for a backend-relative path and HTTP methods.
+type BackendAccessRule struct {
+	PathPrefix   string   `yaml:"pathPrefix"`
+	Methods      []string `yaml:"methods"`
+	ResourceName string   `yaml:"resourceName"`
+	Verb         string   `yaml:"verb"`
 }
 
 // Gateway is an inference entrypoint resolved from the cluster at startup and
@@ -230,7 +259,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("%s: server.auth.jwtSecret is required -- it signs every token, or set server.auth.disabled to run without a login", c.origin())
 	}
 	names, prefixes := map[string]bool{}, map[string]bool{}
-	for i, b := range c.Backends {
+	for i, b := range c.ConfiguredBackends() {
 		if b.Name == "" || b.Prefix == "" {
 			return fmt.Errorf("%s: backends[%d] needs name and prefix", c.origin(), i)
 		}
@@ -255,22 +284,35 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// reservedPrefixes are console's own API; a backend there would shadow them.
-var reservedPrefixes = []string{"/api/iam", "/api/me", "/api/router"}
+// reservedPrefixes are console's own API; a backend or plugin route there
+// would shadow the native handler.
+var reservedPrefixes = []string{"/api/iam", "/api/me", "/api/router", "/api/capabilities"}
+
+// ReservedAPIPrefix reports whether prefix belongs to a Console API. Both
+// configured backends and registered plugin routes are rejected there, so an
+// installed chart cannot answer /api/iam or /api/me on Console's behalf.
+func ReservedAPIPrefix(prefix string) bool {
+	for _, reserved := range reservedPrefixes {
+		if prefix == reserved || strings.HasPrefix(prefix, reserved+"/") {
+			return true
+		}
+	}
+	return false
+}
 
 func validateBackend(b Backend) error {
-	// Only /api/* passes the auth middleware's guard; anything else is served
-	// to anonymous callers as an SPA route.
-	if !strings.HasPrefix(b.Prefix, "/api/") || len(b.Prefix) == len("/api/") {
-		return fmt.Errorf("prefix %q must be a path under /api/", b.Prefix)
+	// Only /api/* and /oapis/* pass the auth middleware's guard; anything else
+	// is served to anonymous callers as an SPA route.
+	validAPI := strings.HasPrefix(b.Prefix, "/api/") && len(b.Prefix) > len("/api/")
+	validOAPIs := strings.HasPrefix(b.Prefix, "/oapis/") && len(b.Prefix) > len("/oapis/")
+	if !validAPI && !validOAPIs {
+		return fmt.Errorf("prefix %q must be a path under /api/ or /oapis/", b.Prefix)
 	}
 	if strings.HasSuffix(b.Prefix, "/") {
 		return fmt.Errorf("prefix %q must not have a trailing slash", b.Prefix)
 	}
-	for _, r := range reservedPrefixes {
-		if b.Prefix == r || strings.HasPrefix(b.Prefix, r+"/") {
-			return fmt.Errorf("prefix %q is reserved by console", b.Prefix)
-		}
+	if ReservedAPIPrefix(b.Prefix) {
+		return fmt.Errorf("prefix %q is reserved by console", b.Prefix)
 	}
 	switch {
 	case b.URL == "" && b.Gateway == nil:
@@ -292,7 +334,48 @@ func validateBackend(b Backend) error {
 	if b.APIKeyEnv != "" && !envNameRE.MatchString(b.APIKeyEnv) {
 		return fmt.Errorf("apiKeyEnv %q is not an environment variable name", b.APIKeyEnv)
 	}
+	if err := validateBackendAccessRules(b.AccessRules); err != nil {
+		return err
+	}
 	return nil
+}
+
+func validateBackendAccessRules(rules []BackendAccessRule) error {
+	seen := make(map[string]bool)
+	for i, rule := range rules {
+		prefix := rule.PathPrefix
+		if !CanonicalBackendPath(prefix) || (prefix != "/" && strings.HasSuffix(prefix, "/")) {
+			return fmt.Errorf("accessRules[%d]: pathPrefix must be a clean backend-relative path", i)
+		}
+		if len(rule.Methods) == 0 || strings.TrimSpace(rule.ResourceName) != rule.ResourceName || rule.ResourceName == "" {
+			return fmt.Errorf("accessRules[%d]: methods and resourceName are required", i)
+		}
+		switch rule.Verb {
+		case "get", "create", "update", "delete":
+		default:
+			return fmt.Errorf("accessRules[%d]: verb must be get, create, update or delete", i)
+		}
+		for _, method := range rule.Methods {
+			switch method {
+			case "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE":
+			default:
+				return fmt.Errorf("accessRules[%d]: unsupported HTTP method %q", i, method)
+			}
+			key := method + " " + prefix
+			if seen[key] {
+				return fmt.Errorf("accessRules[%d]: duplicate rule for %s", i, key)
+			}
+			seen[key] = true
+		}
+	}
+	return nil
+}
+
+// CanonicalBackendPath permits a trailing slash but rejects ambiguous decoded paths.
+func CanonicalBackendPath(p string) bool {
+	return strings.HasPrefix(p, "/") &&
+		(p == "/" || path.Clean(p) == strings.TrimSuffix(p, "/")) &&
+		!strings.ContainsAny(p, "%?#\\") && !strings.ContainsFunc(p, unicode.IsControl)
 }
 
 // validateGateway checks only what can be known without the cluster. Whether the

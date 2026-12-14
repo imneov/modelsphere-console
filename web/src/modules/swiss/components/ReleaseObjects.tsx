@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Gauge, Route, Settings2, ShieldCheck, TriangleAlert } from "lucide-react";
 import {
   api,
+  type AutoscaleState,
   type Condition,
   type LLMScalerSpec,
   type LLMScalerStatus,
@@ -17,19 +18,35 @@ import { HoverHint } from "@swiss/components/ui/hint";
 import { Button } from "@swiss/components/ui/button";
 import { Card } from "@swiss/components/ui/card";
 import { ErrorState } from "@swiss/components/States";
+import { engines, enginesMove, scalerFailing, scalerHold, scalerNeutral } from "@swiss/lib/scaler";
+import { pollOptions, usePollingPaused } from "@swiss/lib/polling";
 import { cn, timeAgo } from "@swiss/lib/utils";
 
 // Unpolled, it loads once per visit and then moves only when the page's own
 // loop or an SLO write refetches it. The staleTime keeps a second reader
 // mounting moments later from fetching it again.
 export function useReleaseObjects(namespace: string, release: string, poll = true) {
+  const paused = usePollingPaused();
+  const active = poll && !paused;
   return useQuery({
     queryKey: ["objects", namespace, release],
     queryFn: () => api.objects(namespace, release),
     retry: false,
-    ...(poll
-      ? { refetchInterval: 15_000 }
-      : { staleTime: 10_000, refetchOnWindowFocus: false, refetchOnReconnect: false }),
+    ...(active ? pollOptions(true, 15_000) : { staleTime: 10_000, ...pollOptions(false, false) }),
+  });
+}
+
+// Polled only while the release is autoscaling: for any other the answer is a
+// plan read on every call.
+export function useAutoscaling(namespace: string, release: string) {
+  const paused = usePollingPaused();
+  return useQuery({
+    queryKey: ["autoscaling", namespace, release],
+    queryFn: () => api.autoscaling(namespace, release),
+    retry: false,
+    refetchInterval: (q) => (!paused && q.state.data?.enabled ? 15_000 : false),
+    refetchOnWindowFocus: !paused,
+    refetchOnReconnect: !paused,
   });
 }
 
@@ -77,7 +94,7 @@ export function ReleaseObjects({
       <div className="grid gap-4 lg:grid-cols-3">
         <RoutePanel objects={objects} loading={q.isPending} />
         <ScalerPanel objects={objects} loading={q.isPending} />
-        <SLOPanel objects={objects} loading={q.isPending} onConfigure={onConfigureSLO} />
+        <SLOPanel namespace={namespace} release={release} objects={objects} loading={q.isPending} onConfigure={onConfigureSLO} />
       </div>
     </section>
   );
@@ -246,12 +263,14 @@ function ScalerPanel({
   );
   const current = status?.currentReplicas;
   const desired = status?.desiredReplicas;
-  const failing = status?.conditions?.find((c) => c.status === "False");
+  const failing = scalerFailing(status?.conditions);
+  const hold = scalerHold(status?.conditions);
   const custom = spec?.metricProvider === "Custom";
 
   let state: React.ReactNode = null;
   if (failing)
     state = <Badge variant="warning">{failing.reason || failing.type}</Badge>;
+  else if (hold) state = <Badge variant="success">steady</Badge>;
   else if (current !== undefined && desired !== undefined) {
     if (desired > current) state = <Badge variant="warning">scaling up</Badge>;
     else if (desired < current)
@@ -349,7 +368,12 @@ function ScalerPanel({
             </div>
           )}
 
-          <Conditions conditions={status?.conditions} />
+          <Conditions
+            conditions={status?.conditions}
+            neutral={scalerNeutral(status?.conditions)}
+            warn={hold ? ["AbleToScale"] : undefined}
+            inverted={["ScalingLimited"]}
+          />
         </>
       )}
     </ObjectCard>
@@ -357,10 +381,14 @@ function ScalerPanel({
 }
 
 function SLOPanel({
+  namespace,
+  release,
   objects,
   loading,
   onConfigure,
 }: {
+  namespace: string;
+  release: string;
   objects?: ObjectResult[];
   loading: boolean;
   onConfigure?: () => void;
@@ -373,6 +401,8 @@ function SLOPanel({
   const max = spec?.maximumDeployment?.value;
   const suspended = min === 0 && max === 0;
   const priority = spec?.priority ?? 0;
+  const autoscale = useAutoscaling(namespace, release).data;
+  const pd = autoscale?.enabled ? autoscale : undefined;
 
   return (
     <ObjectCard
@@ -382,6 +412,8 @@ function SLOPanel({
       result={result}
       loading={loading}
       absent="No LLMSLORequirement: the decision service has no targets for this model."
+      state={pd && <AutoscaleBadge st={pd} />}
+      footer={pd && <PDAutoscale st={pd} />}
       action={
         onConfigure && (
           <Button
@@ -439,6 +471,78 @@ function SLOPanel({
         </>
       )}
     </ObjectCard>
+  );
+}
+
+// An LLMSLORequirement has no status of its own; for a PD release the SLO
+// card's is swissd's autoscaler pass.
+function AutoscaleBadge({ st }: { st: AutoscaleState }) {
+  const badge = (variant: "success" | "warning" | "destructive" | "muted", text: string) => (
+    <Badge variant={variant} title="PD autoscaling">
+      {text}
+    </Badge>
+  );
+  switch (st.outcome) {
+    case "scaled-up":
+      return badge("warning", "scaled up");
+    case "scaled-down":
+      return badge("warning", "scaled down");
+    case "unchanged":
+      return badge("success", "steady");
+    case "held":
+      return badge("warning", "held");
+    case "no-decision":
+      return badge("muted", "no decision");
+    case "error":
+      return badge("destructive", "error");
+    default:
+      return badge("muted", "not evaluated");
+  }
+}
+
+// Engines are shown only for a pdengine decision, the one that sets shape.pd.
+function PDAutoscale({ st }: { st: AutoscaleState }) {
+  const moving = st.want !== undefined && st.want !== st.current;
+  const move = enginesMove(st);
+  const enginesHint = "Prefill and decode engines per slice";
+  return (
+    <div className="mt-auto space-y-2 border-t pt-3">
+      <div className="text-xs font-medium">PD autoscaling</div>
+      <Facts>
+        <Fact label="Slices">
+          <span className="tabular-nums">
+            {st.current}
+            {moving && <> → {st.want}</>}
+          </span>
+        </Fact>
+        {st.pd?.current && (
+          <Fact label="Engines">
+            <span className="tabular-nums" title={enginesHint}>
+              {move ? `${move.cur} → ${move.want}` : engines(st.pd.current)}
+            </span>
+          </Fact>
+        )}
+        <Fact label="Decision">
+          {st.decision !== undefined ? (
+            <span className="tabular-nums">
+              {st.decision}
+              {st.pd?.decision && (
+                <span className="text-muted-foreground" title={enginesHint}>
+                  {" "}
+                  · {engines(st.pd.decision)}
+                </span>
+              )}
+            </span>
+          ) : (
+            <span className="text-muted-foreground">{st.noDecision ? "none from decision-gen" : "—"}</span>
+          )}
+        </Fact>
+        {st.hold && <Fact label="Held">{st.hold}</Fact>}
+        <Fact label="Evaluated">{st.lastEvaluated ? timeAgo(st.lastEvaluated) : "not yet"}</Fact>
+        {st.lastScaled && <Fact label="Last scaled">{timeAgo(st.lastScaled)}</Fact>}
+      </Facts>
+      {st.error && <Callout>{st.error}</Callout>}
+    </div>
   );
 }
 
@@ -596,6 +700,7 @@ function ObjectCard({
   absent,
   state,
   action,
+  footer,
   children,
 }: {
   icon: React.ReactNode;
@@ -606,6 +711,8 @@ function ObjectCard({
   absent: string;
   state?: React.ReactNode;
   action?: React.ReactNode;
+  // Shown whatever reading the object found.
+  footer?: React.ReactNode;
   children: React.ReactNode;
 }) {
   return (
@@ -653,6 +760,7 @@ function ObjectCard({
         ) : (
           children
         )}
+        {!loading && footer}
       </div>
     </Card>
   );
@@ -681,8 +789,20 @@ function Stale({
   );
 }
 
-export function Conditions({ conditions }: { conditions?: Condition[] }) {
+// inverted lists the types whose True is the problem, as ScalingLimited's is.
+export function Conditions({
+  conditions,
+  neutral = [],
+  warn = [],
+  inverted = [],
+}: {
+  conditions?: Condition[];
+  neutral?: string[];
+  warn?: string[];
+  inverted?: string[];
+}) {
   if (!conditions?.length) return null;
+  const is = (c: Condition, healthy: boolean) => c.status === (healthy !== inverted.includes(c.type) ? "True" : "False");
   return (
     <ul className="mt-auto space-y-1.5 border-t pt-3">
       {conditions.map((c) => (
@@ -691,11 +811,15 @@ export function Conditions({ conditions }: { conditions?: Condition[] }) {
             <span
               className={cn(
                 "size-1.5 shrink-0 rounded-full",
-                c.status === "True"
-                  ? "bg-success"
-                  : c.status === "False"
-                    ? "bg-warning"
-                    : "bg-muted-foreground",
+                warn.includes(c.type)
+                  ? "bg-warning"
+                  : neutral.includes(c.type)
+                    ? "bg-muted-foreground"
+                    : is(c, true)
+                      ? "bg-success"
+                      : is(c, false)
+                        ? "bg-warning"
+                        : "bg-muted-foreground",
               )}
             />
             <span className="font-medium">{c.type}</span>

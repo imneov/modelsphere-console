@@ -1,15 +1,17 @@
 import { useState } from "react";
-import { Navigate } from "@swiss/lib/host";
 import { useQuery } from "@tanstack/react-query";
 import { Check, Pencil } from "lucide-react";
-import { api } from "@swiss/lib/api";
+import { api, type ProfileResponse } from "@swiss/lib/api";
 import { Badge } from "@swiss/components/ui/badge";
 import { Button } from "@swiss/components/ui/button";
 import { ProfileEditor } from "@swiss/components/ProfileEditor";
 import { Card, CardContent, CardHeader, CardTitle } from "@swiss/components/ui/card";
+import { HoverHint } from "@swiss/components/ui/hint";
 import { ErrorState, Loading } from "@swiss/components/States";
 import { Code } from "@swiss/components/ui/code";
 import { toYaml } from "@swiss/lib/yaml";
+import { GpuTable } from "@swiss/components/GpuResources";
+import { answerText, siteInputList } from "@swiss/lib/inputs";
 
 export function SiteProfile() {
   const [editing, setEditing] = useState(false);
@@ -22,12 +24,13 @@ export function SiteProfile() {
   if (error) return <ErrorState what="the site profile" error={error} />;
 
   // The stored document does not parse, so there is nothing to show as parsed.
-  // Setup is where it gets fixed -- it opens on the same text -- and the site
-  // reports itself uninitialised anyway, which is the state this is.
-  if (!data.profile) return <Navigate to="/setup" replace />;
+  // It is fixed here rather than at setup: setup is for a site with nothing
+  // stored, and starting over from the default would lose the whole profile.
+  if (!data.profile) return <Repair data={data} />;
 
   const p = data.profile;
   const auth = p.route?.auth;
+  const inputs = siteInputList(p.inputs);
   // A profile from before the list names one catalog, which is the one row it means.
   const catalogs = p.catalogs ?? (p.catalog ? [{ name: "default", url: p.catalog }] : []);
 
@@ -59,24 +62,21 @@ export function SiteProfile() {
       </div>
 
       {editing && (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Edit</CardTitle>
-            <p className="text-sm text-muted-foreground">
-              swissd owns this document and writes it to{" "}
-              <span className="font-mono text-xs">{data.source}</span>. It is checked before it
-              is stored — a profile that does not parse would take the deploy form down.
-            </p>
-          </CardHeader>
-          <CardContent>
-            <ProfileEditor
-              profile={data.profile}
-              yaml={data.yaml ?? ""}
-              submitLabel="Save profile"
-              onSaved={() => setEditing(false)}
-            />
-          </CardContent>
-        </Card>
+        <div className="space-y-3">
+          <h2>
+            <HoverHint
+              text={`swissd owns this document and writes it to ${data.source}. It is checked before it is stored — a profile that does not parse would take the deploy form down.`}
+            >
+              <span className="text-base font-semibold">Edit</span>
+            </HoverHint>
+          </h2>
+          <ProfileEditor
+            profile={data.profile}
+            yaml={data.yaml ?? ""}
+            submitLabel="Save profile"
+            onSaved={() => setEditing(false)}
+          />
+        </div>
       )}
 
       {!editing && (
@@ -87,6 +87,9 @@ export function SiteProfile() {
           >
             <Row label="Namespace" value={p.namespace} fallback="the chart's default" />
             <Row label="GPUs per node" value={p.nodes?.gpusPerNode} />
+            {Object.keys(p.nodes?.gpuProductAliases ?? {}).length > 0 && (
+              <Row label="GPU aliases (ignored)" value={Object.keys(p.nodes!.gpuProductAliases!).join(", ")} />
+            )}
             <Row
               label="Scheduler"
               value={p.schedule?.schedulerName}
@@ -98,6 +101,15 @@ export function SiteProfile() {
               fallback="the chart's default"
             />
           </Section>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">GPU resources</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <GpuTable gpus={p.nodes?.gpus} />
+            </CardContent>
+          </Card>
 
           <Section
             title="Catalogs"
@@ -139,6 +151,25 @@ export function SiteProfile() {
               ))}
             </Section>
           )}
+
+          <Section
+            title="Variant inputs"
+            hint="Answers to the inputs catalog variants declare, by chart key. Only a variant that declares a key takes its answer, and a deploy can still override it."
+          >
+            {inputs.length ? (
+              inputs.map((s, i) => (
+                <Row
+                  key={`${s.key}-${i}`}
+                  label={s.key}
+                  value={s.value == null ? undefined : answerText(s.value)}
+                  fallback={s.value == null ? "(unset)" : '""'}
+                  mono
+                />
+              ))
+            ) : (
+              <Row label="Answers" value={undefined} fallback="none: an input takes its default, or the deploy's answer" />
+            )}
+          </Section>
 
           <Section title="Routing">
             <Row
@@ -208,6 +239,15 @@ export function SiteProfile() {
             />
           </Section>
 
+          <Section title="PD autoscale" hint="swissd's PD slice autoscaler, for releases planned with PD on and the form SLO on.">
+            <Row label="Sync period" value={p.pdScale?.syncPeriodSeconds ? `${p.pdScale.syncPeriodSeconds}s` : undefined} fallback="60s" />
+            <Row
+              label="Defer timeout"
+              value={p.pdScale?.deferTimeoutSeconds === 0 ? "never; defers indefinitely" : p.pdScale?.deferTimeoutSeconds ? `${p.pdScale.deferTimeoutSeconds}s` : undefined}
+              fallback="600s"
+            />
+          </Section>
+
           {p.sites && p.sites.length > 0 && (
             <Section
               title="Other sites"
@@ -217,6 +257,28 @@ export function SiteProfile() {
                 <Row key={`${s.name}-${i}`} label={s.name} value={s.url} mono />
               ))}
             </Section>
+          )}
+
+          {p.presets && Object.keys(p.presets).length > 0 && (
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">Presets</CardTitle>
+                <p className="text-sm text-muted-foreground">
+                  Named values a deploy may pick one of, merged into its form values.
+                </p>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                {Object.entries(p.presets).map(([name, preset]) => (
+                  <div key={name} className="space-y-1.5">
+                    <div className="text-sm">
+                      <span className="font-mono font-medium">{name}</span>
+                      {preset.description && <span className="ml-2 text-muted-foreground">{preset.description}</span>}
+                    </div>
+                    <Code lang="yaml">{toYaml(preset.values ?? {})}</Code>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
           )}
 
           {p.extra && Object.keys(p.extra).length > 0 && (
@@ -234,6 +296,42 @@ export function SiteProfile() {
           )}
         </>
       )}
+    </div>
+  );
+}
+
+// Repair opens on a stored profile that does not parse. The two halves of the
+// editor start differently on purpose: the YAML tab holds the stored text,
+// which is exactly what has to be edited, and the form -- which binds to a
+// parsed profile and has none -- starts from the server's default.
+function Repair({ data }: { data: ProfileResponse }) {
+  const template = useQuery({ queryKey: ["profileTemplate"], queryFn: api.profileTemplate });
+  if (template.isPending) return <Loading what="the site profile" />;
+  if (template.error) return <ErrorState what="the site profile" error={template.error} />;
+  if (!template.data.profile) {
+    return <ErrorState what="the site profile" error={new Error("the default profile does not parse")} />;
+  }
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <h1 className="text-xl font-semibold">Site profile</h1>
+        <p className="mt-1 font-mono text-xs text-muted-foreground">{data.source}</p>
+      </div>
+      <Card>
+        <CardContent className="p-4 text-sm">
+          <div className="font-medium text-warning">
+            The stored profile does not parse, so swissd has nothing to compose against.
+          </div>
+          <pre className="mt-2 overflow-x-auto font-mono text-xs text-muted-foreground">{data.error}</pre>
+          <p className="mt-2 text-muted-foreground">
+            The YAML tab below opens on the stored document — fix the line it names and save.
+            The form tab starts from the default instead, and saving from it would replace the
+            whole profile.
+          </p>
+        </CardContent>
+      </Card>
+      <ProfileEditor profile={template.data.profile} yaml={data.yaml ?? ""} submitLabel="Save profile" />
     </div>
   );
 }
@@ -278,7 +376,7 @@ function Row({
   const unset = value === undefined || value === null || value === "";
   return (
     <>
-      <dt className="text-muted-foreground">{label}</dt>
+      <dt className="break-words text-muted-foreground">{label}</dt>
       <dd
         className={
           (mono && !unset ? "font-mono text-xs " : "") +

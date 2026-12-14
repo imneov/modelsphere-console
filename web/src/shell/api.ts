@@ -72,6 +72,16 @@ export interface Me {
   authDisabled?: boolean;
 }
 
+export interface BackendCapability {
+  configured: boolean;
+  canRead: boolean;
+  canWrite: boolean;
+}
+
+export interface Capabilities {
+  [backend: string]: BackendCapability;
+}
+
 export interface ChangePasswordInput {
   oldPassword: string;
   newPassword: string;
@@ -81,20 +91,29 @@ export interface ChangePasswordInput {
 // (form-encoded, exactly as Rise Global expects) and stores it.
 export async function login(username: string, password: string): Promise<void> {
   const form = new URLSearchParams({ grant_type: "password", username, password });
+  const unavailable = getT("shell")("login.serviceUnavailable");
   const res = await fetch("/oauth/token", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: form.toString(),
+  }).catch(() => {
+    throw new ApiError(0, unavailable);
+  });
+  const body = await res.json().catch(() => {
+    throw new ApiError(res.status, unavailable);
   });
   if (!res.ok) {
-    throw new ApiError(res.status, getT("shell")("login.badCredentials"));
+    const message = res.status === 401 && body?.error === "invalid_grant" ? getT("shell")("login.badCredentials") : unavailable;
+    throw new ApiError(res.status, message);
   }
-  const tok = (await res.json()) as { access_token: string };
-  setToken(tok.access_token);
+  setToken(body.access_token);
 }
 
+const CONSOLE_API = "/oapis/console.modelsphere.dev/v1alpha1";
+
 export const api = {
-  me: () => request<Me>("GET", "/api/me"),
+  capabilities: () => request<Capabilities>("GET", `${CONSOLE_API}/capabilities`),
+  me: () => request<Me>("GET", `${CONSOLE_API}/me`),
   changePassword: (passwords: ChangePasswordInput) =>
-    request<{ status: string }>("POST", "/api/me/password", passwords),
+    request<{ status: string }>("POST", `${CONSOLE_API}/me/password`, passwords),
 };

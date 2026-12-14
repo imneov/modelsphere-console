@@ -8,6 +8,18 @@ chart's `appVersion`; the image and chart are released together under it.
 ## [Unreleased]
 
 ### Added
+- The chart can install a writable catalog — the swiss chart's catalog-server, swiss 0.7.0+; named in the site profile, it lets the Model Library add models even when the site's own catalog is a read-only static index (#90).
+
+### Changed
+- The swiss subchart is 0.7.0 (was 0.6.3). 0.6.3 predates catalog schema v2 and the site profile's `schemaVersion`/`writable`, so with a bundled swiss the Model Library could not read a v2 catalog or save one (#90).
+
+### Fixed
+- Overlay panels keep their edge. The site-wide "no focus ring" rule zeroed the `ring-1` that draws the border of menus, popovers, selects, comboboxes and dialogs, so an open white panel on the white page showed only a faint shadow — the top-bar avatar menu read as a line of text floating under the header.
+- The top-bar avatar menu names the signed-in user — avatar, name, role and, when console has one to read, the email — instead of a single `name · role` line. With `server.auth.disabled` the user button itself turns amber and the avatar carries a dot, so the state shows without opening anything and the bar gains no element; the menu carries 登录已关闭，当前为管理员身份 (*Sign-in off — acting as the administrator*) in place of change-password and sign-out, which that mode cannot honour.
+
+## [0.1.2] - 2026-10-08
+
+### Added
 - Chinese and English, switchable at runtime from the top bar, the preferences panel or the login page; the choice is stored as Rise Global stores it.
 - `@modelsphere/ui` (`web/packages/ui`): an open UI kit forked from Rise Global's design system, with its own zh-CN/en-US component strings.
 - Apache-2.0 `LICENSE` and a `NOTICE` listing third-party components.
@@ -23,6 +35,7 @@ chart's `appVersion`; the image and chart are released together under it.
 - Shell, access control, Playground and router pages use `@modelsphere/ui` in Rise Global's current look: page banner, resource tables with search and pagination, deletes confirmed by typing the name. The swiss module's components follow.
 - The first password change may keep the current password, with a warning (#11).
 - The swiss subchart dependency points at a published swiss chart, pinned to a stable version (#17, #18).
+- The swiss subchart is 0.6.3 (was 0.6.1); its values are unchanged.
 - Deployment status and detail pages reworked (#16).
 - GitHub Actions in `publish.yml` pinned to commit SHAs.
 
@@ -53,5 +66,6 @@ First tagged release.
 - Gateway discovery from the swiss site profile or the route ConfigMap, including one model list across autoconfig's per-model routes.
 - One-command Helm install, with a built-in gateway and an optional CPU demo model; image and chart published to GHCR at one version.
 
-[Unreleased]: https://github.com/modelsphere/console/compare/0.1.1...HEAD
+[Unreleased]: https://github.com/modelsphere/console/compare/0.1.2...HEAD
+[0.1.2]: https://github.com/modelsphere/console/compare/0.1.1...0.1.2
 [0.1.1]: https://github.com/modelsphere/console/releases/tag/0.1.1

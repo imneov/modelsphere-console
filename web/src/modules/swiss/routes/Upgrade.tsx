@@ -1,20 +1,24 @@
 import { useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "@swiss/lib/host";
 import { useMutation, useQueries, useQuery } from "@tanstack/react-query";
-import { ArrowRight, Check, ChevronLeft, ChevronsUpDown, TriangleAlert, Undo2 } from "lucide-react";
+import { ArrowRight, Check, ChevronLeft, ChevronsUpDown, RefreshCw, TriangleAlert, Undo2 } from "lucide-react";
 import {
   api,
   deployApi,
   type ApplyResult,
+  type CatalogSchema,
   type DiffResult,
-  type IndexVariant,
+  type ModelVariant,
   type Node,
   type Plan,
+  type PlanRequest,
+  type CatalogRevision,
   type Tuning,
 } from "@swiss/lib/api";
 import { Badge } from "@swiss/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@swiss/components/ui/card";
 import {
+  applyFlags,
   DeploySettings,
   EMPTY,
   formFromPlan,
@@ -22,17 +26,26 @@ import {
   planRequest,
   type Form,
 } from "@swiss/components/DeploySettings";
+import { useImageSlots } from "@swiss/lib/useImageSlots";
+import { planPdInfo } from "@swiss/lib/pdRoles";
 import { Pipeline } from "@swiss/components/Pipeline";
 import { ErrorState, Loading } from "@swiss/components/States";
-import { CatalogBadge, releaseCatalog as catalogOfRelease } from "@swiss/components/CatalogChoice";
+import { CatalogBadge, SchemaBadge, releaseCatalog as catalogOfRelease } from "@swiss/components/CatalogChoice";
 import { movableCatalogs } from "@swiss/lib/upgrade";
+import { cacheCard } from "@swiss/lib/cache";
+import { CHECK_MS, INPUTS_ANNOTATION, inputRows, inputsAnswered, releaseInputState, siteSaves } from "@swiss/lib/inputs";
+import { affinityInvalid } from "@swiss/lib/affinity";
+import { SiteSaves, useSiteSaver } from "@swiss/components/SiteSaves";
+import { useDebounced } from "@swiss/lib/useDebounced";
 import { chartVersionChoice, Select, TargetRow } from "@swiss/components/ChartVersion";
 import { CatalogModelDiff } from "@swiss/components/CatalogModelDiff";
 import { VariantCard } from "@swiss/components/VariantCard";
 import { Dialog } from "@swiss/components/ui/dialog";
-import { gpuCount } from "@swiss/lib/gpu";
+import { deployCapacity, gpuCount, pickableProducts, unlistedProducts, vendorResources } from "@swiss/lib/gpu";
 import { Button } from "@swiss/components/ui/button";
-import { comparison, formatUplift, reportLink, variantKind, workloadSummary } from "@swiss/lib/catalog";
+import { cn } from "@swiss/lib/utils";
+import { comparison, formatUplift, reportLink, sharedVersion, variantKind, workloadSummary } from "@swiss/lib/catalog";
+import { isUninstalling } from "@swiss/lib/phase";
 
 export function Upgrade() {
   const { namespace = "", release = "" } = useParams();
@@ -65,7 +78,13 @@ export function Upgrade() {
     staleTime: Infinity,
   });
   const cluster = useQuery({ queryKey: ["cluster"], queryFn: api.cluster });
+  const live = useQuery({
+    queryKey: ["status", namespace, release],
+    queryFn: () => api.status(namespace, release),
+    refetchInterval: 15_000,
+  });
   const nodes = useQuery({ queryKey: ["nodes"], queryFn: api.nodes });
+  const profile = useQuery({ queryKey: ["profile"], queryFn: api.profile, retry: false });
   const catalogs = cluster.data?.catalogs ?? [];
   const recorded = current.data?.source;
   const releaseCatalog = recorded ? catalogOfRelease(catalogs, recorded) : undefined;
@@ -78,23 +97,31 @@ export function Upgrade() {
       enabled: !rollbackTo,
     })),
   });
-  const modelIn = (name?: string) =>
-    indexes[catalogs.findIndex((c) => c.name === name)]?.data?.index.models.find(
-      (m) => m.name === recorded?.model,
-    );
+  const listing = (name?: string) => indexes[catalogs.findIndex((c) => c.name === name)]?.data;
+  const modelIn = (name?: string) => listing(name)?.models.find((m) => m.name === recorded?.model);
   const { hf, movable } = movableCatalogs(catalogs, recorded ?? {}, releaseCatalog, (c) => modelIn(c)?.source.hf);
-  // For the model path default, which is the site's template resolved against
-  // this model's hf -- the same value the deploy page shows.
-  const entry = useQuery({
-    queryKey: ["model", catalogName, current.data?.source.model ?? "", version],
-    queryFn: () => api.model(current.data!.source.model, version || undefined, catalogName),
-    enabled: !!current.data && !!catalogName,
-  });
   const model = modelIn(catalogName);
-  const versions = model?.versions.map((v) => v.version) ?? [];
-  const variants = model?.versions.find((v) => v.version === (version || model.latest))?.variants ?? [];
+  const schema = listing(catalogName)?.schema;
+  // The variants as listed now. A version is chosen for the kept variant from
+  // its own history: on v2 versions are per variant, on v1 the model's.
+  const variants = model?.variants ?? [];
   const keptVariant = variant || recorded?.variant || "";
-  const variantMissing = !!model && !variants.some((v) => v.id === keptVariant);
+  const keptPin = variants.find((v) => v.id === keptVariant);
+  const variantMissing = !!model && !keptPin;
+  const history = useQuery({
+    queryKey: ["history", catalogName, recorded?.model, keptVariant],
+    queryFn: () => api.history(recorded!.model, { catalog: catalogName, variant: keptVariant }),
+    enabled: !!recorded && !!catalogName && !variantMissing && !rollbackTo,
+    retry: false,
+  });
+  const versions = history.data?.revisions.map((r) => r.version) ?? [];
+  // For the model path default, which is the site's template resolved against
+  // this model's hf -- the same value the deploy page shows -- and the image.
+  const entry = useQuery({
+    queryKey: ["model", catalogName, recorded?.model ?? "", keptVariant, version],
+    queryFn: () => api.model(recorded!.model, { catalog: catalogName, variant: keptVariant, version: version || undefined }),
+    enabled: !!recorded && !!catalogName && !variantMissing,
+  });
   const chartVersions = useQuery({
     queryKey: ["chart-versions", catalogName, recorded?.model, version, keptVariant],
     queryFn: () =>
@@ -105,6 +132,8 @@ export function Upgrade() {
   });
 
   const [form, setForm] = useState<Form>(EMPTY);
+  const checkedInputs = useDebounced(form.inputs, CHECK_MS);
+  const siteSaver = useSiteSaver(profile.data);
   const [plan, setPlan] = useState<Plan | null>(null);
   const [diff, setDiff] = useState<DiffResult | null>(null);
   const [applied, setApplied] = useState<ApplyResult | null>(null);
@@ -114,10 +143,18 @@ export function Upgrade() {
   // rollback, from the revision being restored, which is what would come back.
   // An upgrade whose form starts empty would silently propose dropping every
   // setting.
+  const from = rollbackTo ? archived.data : current.data;
+  const seedReady =
+    !!from &&
+    !cluster.isPending &&
+    !profile.isPending &&
+    (!!rollbackTo || !catalogName || variantMissing || !entry.isPending);
+  const [seededFromPlan, setSeededFromPlan] = useState(false);
   useEffect(() => {
-    const from = rollbackTo ? archived.data : current.data;
-    if (from) setForm(formFromPlan(from));
-  }, [current.data, archived.data, rollbackTo]);
+    if (!seedReady || seededFromPlan) return;
+    setForm(formFromPlan(from, profile.data?.profile?.nodes?.gpus, rollbackTo ? undefined : entry.data?.variant));
+    setSeededFromPlan(true);
+  }, [seedReady, seededFromPlan, from, profile.data, rollbackTo, entry.data]);
 
   const reset = () => {
     setPlan(null);
@@ -130,21 +167,65 @@ export function Upgrade() {
     reset();
   };
 
-  const planM = useMutation({
-    mutationFn: () =>
-      deployApi.plan(
-        planRequest(form, {
-          model: current.data!.source.model,
+  // Before the early returns: the image dry run is a hook and has to see the
+  // same request compose sends. A rollback reapplies an archived plan, so it
+  // does not ask the chart what it would render.
+  const pin = entry.data?.variant;
+  const chart = chartVersionChoice({
+    running: current.data?.chart,
+    list: chartVersions,
+    value: chartVersion,
+    onChange: (v) => {
+      setChartVersion(v);
+      reset();
+    },
+  });
+  const cache = cacheCard(
+    profile.data?.profile,
+    pin,
+    { name: pin?.chart.name ?? current.data?.chart.name, version: chart.resolved ?? pin?.chart.version ?? current.data?.chart.version },
+  );
+  const requestOf = (f: Form): PlanRequest | undefined =>
+    current.data
+      ? planRequest(f, {
+          model: current.data.source.model,
           version: version || undefined,
           variant: variant || undefined,
           catalog: moving ? targetCatalog : undefined,
           chartVersion: chartVersion || undefined,
+          forceGpuProducts: unlistedProducts(keptPin?.requires.gpuProduct, f.gpuProducts).length > 0,
           // The server carries forward anything the form does not cover, so a
           // value set once from a flag survives the upgrade instead of being
           // dropped by a form that never knew about it.
           fromRelease: release,
-        }),
-      ),
+          cacheUnsupported: !!cache.unsupported,
+          // Until the target variant has loaded, leave the release's input writes as they are.
+          inputs: rollbackTo || !entry.data ? undefined : (entry.data.variant.inputs ?? []),
+          inputsAnnotation: rollbackTo ? undefined : current.data.additionalAnnotations?.[INPUTS_ANNOTATION],
+          siteInputs: profile.data?.profile?.inputs,
+          hf: entry.data?.model.source?.hf,
+          formLayer: current.data.layers?.form,
+          values: entry.data?.variant.values ?? current.data.layers?.catalog,
+          siteEnv: profile.data?.profile?.extra,
+          gpuSpecs: profile.data?.profile?.nodes?.gpus,
+          gpuVendor: keptPin?.requires.vendor ?? pin?.requires.vendor,
+        })
+      : undefined;
+  // Chart discovery runs once on open after the form is seeded, on target changes, and on manual refresh.
+  // A rollback reapplies an archived plan and does not ask the chart.
+  const canDiscover =
+    !rollbackTo &&
+    seededFromPlan &&
+    !current.isPending &&
+    !!current.data &&
+    !cluster.isPending &&
+    !profile.isPending &&
+    (!catalogName || variantMissing || !entry.isPending) &&
+    cluster.data?.allowDeploy !== false;
+  const discovered = useImageSlots(form, (f) => (rollbackTo ? undefined : requestOf(f)), canDiscover, profile.data?.profile?.nodes?.gpus);
+
+  const planM = useMutation({
+    mutationFn: () => deployApi.plan(requestOf(form)!),
     // The previous plan is superseded the moment a recompose starts. Dropping
     // it here rather than on the way back means a failed compose leaves
     // nothing to act on, instead of a stale plan the error message sits behind.
@@ -166,35 +247,45 @@ export function Upgrade() {
       return <ErrorState what={`the plan for revision ${rollbackTo}`} error={archived.error} />;
     }
   }
+  if (live.data && isUninstalling(live.data)) {
+    return (
+      <div className="space-y-4">
+        <Back namespace={namespace} />
+        <Card>
+          <CardContent className="flex items-start gap-3 p-4 text-sm">
+            <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warning" />
+            <div>This release is uninstalling; wait until its pods are gone.</div>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
 
   const cur = current.data;
-  const targetVersion = version || model?.latest;
+  const targetVersion = version || keptPin?.version;
   // A move is a different catalog's entry, not a republish of this one.
   const digestWarn = moving
     ? undefined
-    : republishWarning(cur.source, model?.versions, targetVersion, variant || cur.source.variant);
-  const site = indexes[catalogs.findIndex((c) => c.name === catalogName)]?.data?.index.site;
-  const optimized = targetVersion ? comparison(variants, targetVersion, model?.tuning) : null;
-  const report = optimized && model ? reportLink(site, model.name, optimized.report) : undefined;
-  const keptInfo = variants.find((v) => v.id === keptVariant);
+    : republishWarning(cur.source, schema, history.data?.revisions, targetVersion, keptVariant);
+  const optimized = comparison(variants, model?.tuning);
+  const report = optimized && model ? reportLink(listing(catalogName)?.site, model.name, optimized.report) : undefined;
   const pickVariant = (id: string) => {
     setVariant(id === cur.source.variant ? "" : id);
+    // On v2 another variant has versions of its own.
+    setVersion("");
     setChartVersion("");
     setPicking(false);
     reset();
   };
-  const chart = chartVersionChoice({
-    running: cur.chart,
-    list: chartVersions,
-    value: chartVersion,
-    onChange: (v) => {
-      setChartVersion(v);
-      reset();
-    },
-  });
   // What the pipeline acts on: a composed plan on an upgrade, the archive on a
   // rollback. Nothing else about the page differs.
   const target = rollbackTo ? (archived.data ?? null) : plan;
+  const inputsAnnotation = rollbackTo ? undefined : cur.additionalAnnotations?.[INPUTS_ANNOTATION];
+  const inputs = inputRows(pin?.inputs, profile.data?.profile, entry.data?.model.source?.hf ?? "", cur.source.model, pin?.values, cur.layers?.form, inputsAnnotation);
+  const droppedInputs = !rollbackTo && entry.data ? releaseInputState(pin?.inputs ?? [], pin?.values, cur.layers?.form, inputsAnnotation).dropped : [];
+  // A rollback re-applies an archived plan: nothing typed, nothing to save.
+  const remember = rollbackTo ? undefined : siteSaver.remember;
+  const saves = remember ? siteSaves(inputs, form.inputs, remember) : [];
 
   if (!cluster.data?.allowDeploy) {
     return (
@@ -214,21 +305,38 @@ export function Upgrade() {
     <div className="space-y-5">
       <Back namespace={namespace} />
 
-      <div>
-        <h1 className="text-xl font-semibold">
-          {rollbackTo ? `Roll back ${release} to revision ${rollbackTo}` : `Upgrade ${release}`}
-        </h1>
-        <p className="mt-1 flex flex-wrap items-center gap-1 text-sm text-muted-foreground">
-          <Badge variant="outline">{namespace}</Badge>
-          <CatalogBadge name={releaseCatalog ?? ""} show={catalogs.length > 1} /> {cur.source.model}
-          {cur.source.version && ` v${cur.source.version}`} · {cur.source.variant} · chart{" "}
-          {cur.chart.name}-{cur.chart.version}
-        </p>
-        {rollbackTo > 0 && (
-          <p className="mt-1 text-sm text-muted-foreground">
-            That is what is deployed now. Everything below is revision {rollbackTo}, as it ran
-            — a rollback re-applies it forward as a new revision.
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold">
+            {rollbackTo ? `Roll back ${release} to revision ${rollbackTo}` : `Upgrade ${release}`}
+          </h1>
+          <p className="mt-1 flex flex-wrap items-center gap-1 text-sm text-muted-foreground">
+            <Badge variant="outline">{namespace}</Badge>
+            <CatalogBadge name={releaseCatalog ?? ""} show={catalogs.length > 1} />
+            <SchemaBadge schema={catalogs.find((c) => c.name === releaseCatalog)?.schema} /> {cur.source.model}
+            {cur.source.version && ` v${cur.source.version}`} · {cur.source.variant} · chart{" "}
+            {cur.chart.name}-{cur.chart.version}
           </p>
+          {rollbackTo > 0 && (
+            <p className="mt-1 text-sm text-muted-foreground">
+              That is what is deployed now. Everything below is revision {rollbackTo}, as it ran
+              — a rollback re-applies it forward as a new revision.
+            </p>
+          )}
+        </div>
+        {!rollbackTo && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="shrink-0"
+            disabled={!canDiscover || discovered.fetching}
+            onClick={() => void discovered.reload()}
+            title="Re-run dry-run compose with the current settings to refresh chart defaults"
+          >
+            <RefreshCw className={cn("size-3.5", discovered.fetching && "animate-spin")} />
+            Refresh
+          </Button>
         )}
       </div>
 
@@ -298,7 +406,12 @@ export function Upgrade() {
               </TargetRow>
             )}
             <TargetRow
-              label="Model version"
+              label={schema === "v2" ? "Variant version" : "Model version"}
+              hint={
+                schema === "v2"
+                  ? "Each variant of a v2 catalog has its own versions; another variant starts on its latest."
+                  : "A v1 version is the model's: every variant of it moves together."
+              }
               from={cur.source.version ?? "unpinned"}
               changing={!!targetVersion && targetVersion !== cur.source.version}
               caption={digestWarn}
@@ -312,8 +425,8 @@ export function Upgrade() {
                   setChartVersion("");
                   reset();
                 }}
-                options={versions}
-                emptyLabel={model?.latest ? `latest (${model.latest})` : "latest"}
+                options={versions.filter((v) => v !== keptPin?.version)}
+                emptyLabel={keptPin ? `latest (${keptPin.version})` : "latest"}
               />
             </TargetRow>
             <TargetRow
@@ -321,7 +434,7 @@ export function Upgrade() {
               hint="Parallelism and hardware. Moving to another catalog keeps the engine, so variants on another one are disabled."
               from={cur.source.variant}
               changing={!!variant && variant !== cur.source.variant}
-              caption={variantMissing ? `${catalogName} has no ${keptVariant} in this version: choose another.` : undefined}
+              caption={variantMissing ? `${catalogName} no longer lists ${keptVariant}: choose another.` : undefined}
               tone="warning"
             >
               <button
@@ -332,9 +445,9 @@ export function Upgrade() {
                 className="flex h-9 w-full items-center gap-2 rounded-md border bg-background px-3 text-left text-sm hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-offset-1 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 <span className="truncate font-mono">{keptVariant}</span>
-                {keptInfo && (
+                {keptPin && (
                   <span className="hidden truncate text-xs text-muted-foreground sm:inline">
-                    {keptInfo.engine} · {gpuCount(keptInfo.requires)}
+                    {keptPin.engine} · {gpuCount(keptPin.requires)}
                   </span>
                 )}
                 {!variant && <Badge variant="muted">kept</Badge>}
@@ -374,7 +487,7 @@ export function Upgrade() {
           subtitle={
             <>
               {cur.source.model}
-              {targetVersion && ` v${targetVersion}`}
+              {sharedVersion(variants) && ` v${sharedVersion(variants)}`}
               {catalogs.length > 1 && catalogName && ` · ${catalogName}`}
               {moving && ` · a catalog move keeps ${cur.engine}`}
             </>
@@ -394,7 +507,6 @@ export function Upgrade() {
             selected={keptVariant}
             onPick={pickVariant}
             tuning={model?.tuning}
-            version={targetVersion}
             report={report}
             nodes={nodes.data?.nodes}
           />
@@ -413,14 +525,30 @@ export function Upgrade() {
         form={form}
         onChange={update}
         cluster={cluster.data}
-        supportedGPUs={variants.find((v) => v.id === (variant || cur.source.variant))?.requires.gpuProduct}
-        clusterGPUs={nodes.data?.nodes.map((n) => n.GPUProduct)}
+        supportedGPUs={keptPin?.requires.gpuProduct}
+        clusterGPUs={pickableProducts(nodes.data?.nodes, keptPin?.requires.vendor, profile.data?.profile?.nodes?.gpus, form.gpuResource)}
+        gpuResources={keptPin?.requires.gpus && profile.data?.profile?.nodes?.gpus ? vendorResources(profile.data.profile.nodes.gpus, keptPin.requires.vendor) : undefined}
+        capacity={
+          keptPin?.requires.gpus
+            ? { ...deployCapacity(keptPin.requires, form, nodes.data?.nodes, profile.data?.profile?.nodes?.gpus), refreshing: nodes.isFetching, onRefresh: () => nodes.refetch() }
+            : undefined
+        }
         localPathDefault={entry.data?.localPath}
         localPathPlaceholder={entry.data?.pathTemplate}
-        image={imageOf(
-          entry.data?.entry.variants.find((v) => v.id === (variant || cur.source.variant)),
-          entry.data?.imageRepository,
-        )}
+        inputs={inputs}
+        droppedInputs={droppedInputs}
+        remember={remember}
+        onRemember={siteSaver.onRemember}
+        image={imageOf(entry.data?.variant, entry.data?.imageRepository)}
+        imageMirror={profile.data?.profile?.registry?.mirror}
+        slots={rollbackTo ? undefined : discovered.slots}
+        slotsError={rollbackTo ? undefined : discovered.queryError}
+        resources={rollbackTo ? undefined : discovered.resources}
+        pd={rollbackTo ? planPdInfo(archived.data?.layers, profile.data?.profile?.nodes?.gpus) : discovered.pd}
+        nodes={nodes.data?.nodes}
+        gpuSpecs={profile.data?.profile?.nodes?.gpus}
+        gpuVendor={keptPin?.requires.vendor ?? pin?.requires.vendor}
+        cache={cache}
         lockIdentity
         readOnly={rollbackTo > 0}
       />
@@ -436,9 +564,14 @@ export function Upgrade() {
         onTab={setTab}
         onCompose={() => planM.mutate()}
         composing={planM.isPending}
+        composeDisabled={!rollbackTo && (!seededFromPlan || !inputsAnswered(inputs, checkedInputs) || affinityInvalid(form.affinity))}
         composeLabel={planM.isPending ? "Composing…" : plan ? "Recompose upgrade" : "Compose upgrade"}
+        applyFlags={applyFlags(form)}
         onDiff={setDiff}
-        onApplied={setApplied}
+        onApplied={(r) => {
+          setApplied(r);
+          siteSaver.save(saves);
+        }}
       >
         {target && (
           <WhatMoves
@@ -448,28 +581,29 @@ export function Upgrade() {
             rollback={rollbackTo > 0}
           />
         )}
+        <SiteSaves saves={saves} />
       </Pipeline>
     </div>
   );
 }
 
-// The catalog republished the version this release is on. Only while the
-// target stays on that version and variant: picking another version is a
-// different upgrade, and the index already carries the digest to compare.
-function republishWarning(
+// The catalog republished the version this release is on: the same variant at
+// the same version, under another digest. Only while the target stays on that
+// version and variant, and only against a catalog of the schema the plan was
+// composed from -- a v1 digest is of a version file, a v2 one of a variant file.
+export function republishWarning(
   source: Plan["source"],
-  versions: { version: string; digest: string; variants: { id: string }[] }[] | undefined,
+  schema: CatalogSchema | undefined,
+  revisions: Pick<CatalogRevision, "version" | "digest">[] | undefined,
   targetVersion: string | undefined,
   variant: string,
 ): string | undefined {
-  if (!source.digest || !source.version || !targetVersion || targetVersion !== source.version || !versions) {
-    return;
-  }
-  const published = versions.find((v) => v.version === targetVersion);
-  if (!published || published.digest === source.digest || !published.variants.some((v) => v.id === variant)) {
-    return;
-  }
-  return `version ${targetVersion} variant ${variant}: upstream digest changed since this was deployed`;
+  if (!source.digest || !source.version || !revisions) return;
+  if (targetVersion !== source.version || variant !== source.variant) return;
+  if ((source.schema ?? "v1") !== (schema ?? "v1")) return;
+  const published = revisions.find((r) => r.version === source.version);
+  if (!published || published.digest === source.digest) return;
+  return `version ${source.version} variant ${variant}: upstream digest changed since this was deployed`;
 }
 
 // The cards the model page shows, as an upgrade's choice: the deployed one
@@ -482,21 +616,20 @@ export function VariantChoices({
   selected,
   onPick,
   tuning,
-  version,
   report,
   nodes,
 }: {
-  variants: IndexVariant[];
+  variants: ModelVariant[];
   current: Plan;
   moving: boolean;
   selected: string;
   onPick: (id: string) => void;
   tuning?: Tuning[];
-  version?: string;
   report?: string;
   nodes?: Node[];
 }) {
-  const cmp = version ? comparison(variants, version, tuning) : null;
+  const cmp = comparison(variants, tuning);
+  const shared = sharedVersion(variants);
   return (
     <div className="grid gap-3 md:grid-cols-2">
       {variants.map((v) => {
@@ -509,14 +642,19 @@ export function VariantChoices({
             kind={variantKind(v, tuning)}
             uplift={
               optimized && cmp.uplift != null
-                ? formatUplift(cmp.uplift) + (cmp.version !== version ? ` on v${cmp.version}` : "")
+                ? formatUplift(cmp.uplift) + (cmp.older ? ` on v${cmp.version}` : "")
                 : undefined
             }
             upliftTitle={optimized && cmp.workloads.length ? workloadSummary(cmp) : undefined}
             report={optimized ? report : undefined}
             workloads={optimized && cmp.workloads.length ? cmp.workloads : undefined}
             nodes={nodes}
-            tags={!moving && v.id === current.source.variant && <Badge variant="outline">deployed</Badge>}
+            tags={
+              <>
+                {!shared && <Badge variant="muted">v{v.version}</Badge>}
+                {!moving && v.id === current.source.variant && <Badge variant="outline">deployed</Badge>}
+              </>
+            }
             selected={v.id === selected}
             disabled={otherEngine ? `Runs on ${v.engine}; a catalog move keeps ${current.engine}` : undefined}
             action={
@@ -561,14 +699,14 @@ function WhatMoves({
       </CardHeader>
       <CardContent className="space-y-2">
         <Change label="Catalog" from={currentCatalog} to={proposed.source.catalogName ?? currentCatalog} />
-        <Change label="Model version" from={current.source.version} to={proposed.source.version} />
+        <Change label="Version" from={current.source.version} to={proposed.source.version} />
         <Change
           label="Chart"
           from={`${current.chart.name}-${current.chart.version}`}
           to={`${proposed.chart.name}-${proposed.chart.version}`}
         />
         <Change
-          label="Entry digest"
+          label="Digest"
           from={current.source.digest?.slice(7, 19)}
           to={proposed.source.digest?.slice(7, 19)}
         />

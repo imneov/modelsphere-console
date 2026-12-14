@@ -1,5 +1,5 @@
-// 设计系统组件的默认文案，中文为真源。key 结构与 ui.en-US.ts 必须一致（类型检查 + i18n/locales.test.ts）。
-// 语法为 ICU：插值 {name}；中文值不写 plural / select；字面花括号写成 '{'…'}'。
+// The Chinese ICU catalog defines the message keys for other locales. Use {name} for interpolation and
+// quote literal braces. Chinese messages do not use plural or select branches.
 const zhCN = {
   shared: {
     cancel: "取消",
@@ -34,6 +34,10 @@ const zhCN = {
     copyToken: "复制 {token}",
     selectAll: "全选",
     search: "搜索",
+  },
+  emptyState: {
+    unavailable: { title: "暂不可用" },
+    forbidden: { title: "无权访问", description: "请联系管理员开通相应权限" },
   },
   resourceTable: {
     filters: {
@@ -242,6 +246,7 @@ const zhCN = {
     hint: "点行尾箭头搬单个，勾选后用列底按钮批量搬。",
   },
   filterSelect: {
+    all: "全部",
     clear: "清除{title}筛选",
   },
   fieldHint: {

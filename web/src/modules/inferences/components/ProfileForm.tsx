@@ -1,13 +1,46 @@
 import { useState, type ReactNode } from "react";
-import { Button, Checkbox, FieldHint, FieldInput, FloatingField, FormSection, Input, Switch } from "@modelsphere/ui";
+import { Button, Checkbox, FieldHint, FieldInput, FieldSelect, FloatingField, FormSection, Input, Switch } from "@modelsphere/ui";
 import { Plus, X } from "lucide-react";
 import type { RouteAuth, SiteProfile } from "@swiss/lib/api";
 import { useT } from "@/modules/inferences/i18n";
-import { fromRows, markDefault, toRows, type Row } from "@/modules/inferences/profile-lib";
+import { fromRows, markDefault, toRows, withNodes, type Row } from "@/modules/inferences/profile-lib";
+import { useSiteInputRows } from "@swiss/lib/useSiteInputRows";
+import { GpuTable } from "@/modules/inferences/components/GpuResources";
+import { PresetTable } from "@/modules/inferences/components/PresetTable";
+import { catalogErrors, FEATURES, featureOn, withFeature, type CatalogError } from "@swiss/lib/profile";
 
-const GROUPS = ["placement", "catalog", "model", "routing", "auth", "scaler", "sites"] as const;
+// The copied swiss types predate writable.
+type CatalogRepo = NonNullable<SiteProfile["catalogs"]>[number] & { writable?: boolean };
 
-export function ProfileForm({ value: p, onChange, submitted, collapsible }: { value: SiteProfile; onChange: (next: SiteProfile) => void; submitted: boolean; collapsible?: boolean }) {
+// A writable catalog's token as the editor holds it: typed, whether swissd has one the save
+// keeps or drops (an edited catalog), and why swissd did not keep the one last saved.
+export interface TokenField {
+  value: string;
+  stored: boolean;
+  dropped?: boolean;
+  refused?: string;
+  onChange: (v: string) => void;
+}
+
+const GROUPS = ["placement", "catalog", "model", "inputs", "presets", "routing", "auth", "scaler", "pdScale", "defaults", "sites"] as const;
+
+export type ProfileSectionKey = (typeof GROUPS)[number] | "gpus";
+
+export function ProfileForm({
+  value: p,
+  onChange,
+  submitted,
+  collapsible,
+  token,
+  section,
+}: {
+  value: SiteProfile;
+  onChange: (next: SiteProfile) => void;
+  submitted: boolean;
+  collapsible?: boolean;
+  token?: (catalog: string) => TokenField;
+  section?: ProfileSectionKey;
+}) {
   const t = useT();
   const f = (k: string) => t(`profile.fields.${k}`);
   const [open, setOpen] = useState<Record<string, boolean>>(Object.fromEntries(GROUPS.map((g) => [g, true])));
@@ -15,22 +48,38 @@ export function ProfileForm({ value: p, onChange, submitted, collapsible }: { va
   const route = (patch: NonNullable<SiteProfile["route"]>) => set({ route: { ...p.route, ...patch } });
   const auth = (patch: RouteAuth) => route({ auth: { ...p.route?.auth, ...patch } });
   const scaler = (patch: NonNullable<SiteProfile["scaler"]>) => set({ scaler: { ...p.scaler, ...patch } });
+  const pdScale = (patch: NonNullable<SiteProfile["pdScale"]>) => set({ pdScale: { ...p.pdScale, ...patch } });
+  // Empty is unset; 0 is a value (deferTimeoutSeconds 0 defers indefinitely).
+  const secs = (v: string) => (v.replace(/\D/g, "") ? Number(v.replace(/\D/g, "")) : undefined);
   const str = (v: string) => v || undefined;
-  const group = (g: (typeof GROUPS)[number], children: ReactNode) => (
-    <FormSection
-      title={t(`profile.groups.${g}`)}
-      summary={["placement", "catalog", "model", "routing", "auth", "sites"].includes(g) ? t(`profile.hints.${g}`) : undefined}
-      expanded={collapsible ? open[g] : undefined}
-      onExpandedChange={collapsible ? (o) => setOpen((s) => ({ ...s, [g]: o })) : undefined}
-    >
-      <div className="flex flex-col gap-3">{children}</div>
-    </FormSection>
-  );
+  const catalogs = p.catalogs ?? [];
+  const catalogErrs = catalogErrors(catalogs);
+  const group = (g: (typeof GROUPS)[number], children: ReactNode) => {
+    if (section) return section === g ? <div className="flex flex-col gap-3">{children}</div> : null;
+    return (
+      <FormSection
+        title={t(`profile.groups.${g}`)}
+        summary={g !== "scaler" ? t(`profile.hints.${g}`) : undefined}
+        expanded={collapsible ? open[g] : undefined}
+        onExpandedChange={collapsible ? (o) => setOpen((s) => ({ ...s, [g]: o })) : undefined}
+      >
+        <div className="flex flex-col gap-3">{children}</div>
+      </FormSection>
+    );
+  };
   const input = (label: string, value: string | number | undefined, onValue: (v: string) => void, opts: { hint?: string; placeholder?: string; required?: boolean; error?: string; mono?: boolean } = {}) => (
     <FloatingField label={label} hint={opts.hint} required={opts.required} error={opts.error}>
       <FieldInput value={value ?? ""} onChange={(e) => onValue(e.target.value)} placeholder={opts.placeholder} className={opts.mono ? "font-mono text-xs" : undefined} />
     </FloatingField>
   );
+
+  const gpuEditor = (
+    <Group label={f("gpus")} hint={f("gpusHint")}>
+      <GpuTable gpus={p.nodes?.gpus} onChange={(gpus) => set({ nodes: withNodes(p.nodes, { gpus }) })} />
+    </Group>
+  );
+
+  if (section === "gpus") return <div className="flex flex-col gap-3">{gpuEditor}</div>;
 
   return (
     <div className="flex flex-col gap-4">
@@ -43,7 +92,16 @@ export function ProfileForm({ value: p, onChange, submitted, collapsible }: { va
             {input(f("scheduler"), p.schedule?.schedulerName, (v) => set({ schedule: { ...p.schedule, schedulerName: str(v) } }), { placeholder: f("chartDefault") })}
             {input(f("priorityClass"), p.schedule?.priorityClassName, (v) => set({ schedule: { ...p.schedule, priorityClassName: str(v) } }), { placeholder: f("chartDefault") })}
           </div>
-          {input(f("gpusPerNode"), p.nodes?.gpusPerNode, (v) => set({ nodes: v.replace(/\D/g, "") ? { gpusPerNode: Number(v.replace(/\D/g, "")) } : undefined }), { hint: f("gpusPerNodeHint") })}
+          {input(f("gpusPerNode"), p.nodes?.gpusPerNode, (v) => set({ nodes: withNodes(p.nodes, { gpusPerNode: v.replace(/\D/g, "") ? Number(v.replace(/\D/g, "")) : undefined }) }), { hint: f("gpusPerNodeHint") })}
+          {!section && gpuEditor}
+          {p.nodes?.gpuProductAliases && (
+            <div className="flex items-center gap-2 rounded-md border border-dashed px-3 py-2 text-xs text-muted-foreground">
+              {f("gpuAliasesIgnored")}
+              <Button variant="ghost" size="sm" className="ms-auto" onClick={() => set({ nodes: withNodes(p.nodes, { gpuProductAliases: undefined }) })}>
+                {f("gpuAliasesRemove")}
+              </Button>
+            </div>
+          )}
         </>,
       )}
 
@@ -51,18 +109,18 @@ export function ProfileForm({ value: p, onChange, submitted, collapsible }: { va
         "catalog",
         <>
           <Group label={f("catalogs")} hint={f("catalogsHint")}>
-            {(p.catalogs ?? []).map((c, i) => (
-              <div key={i} className="grid grid-cols-[10rem_1fr_auto_auto] items-center gap-2">
-                <Input value={c.name} onChange={(e) => set({ catalogs: p.catalogs!.map((x, j) => (j === i ? { ...x, name: e.target.value } : x)) })} placeholder={f("catalogName")} aria-label={f("catalogName")} />
-                <Input value={c.url} onChange={(e) => set({ catalogs: p.catalogs!.map((x, j) => (j === i ? { ...x, url: e.target.value } : x)) })} placeholder={f("catalogUrl")} aria-label={f("catalogUrl")} className="font-mono text-xs" />
-                <label className="flex items-center gap-1.5 text-sm whitespace-nowrap">
-                  <Checkbox checked={!!c.default} onCheckedChange={(on) => set({ catalogs: markDefault(p.catalogs!, i, !!on) })} />
-                  {f("catalogDefault")}
-                </label>
-                <Remove onClick={() => set({ catalogs: p.catalogs!.filter((_, j) => j !== i) })} />
-              </div>
+            {catalogs.map((c, i) => (
+              <CatalogRow
+                key={i}
+                value={c}
+                errors={submitted ? catalogErrs[i] : {}}
+                token={token?.(c.name)}
+                onChange={(patch) => set({ catalogs: catalogs.map((x, j) => (j === i ? { ...x, ...patch } : x)) })}
+                onDefault={(on) => set({ catalogs: markDefault(catalogs, i, on) })}
+                onRemove={() => set({ catalogs: catalogs.filter((_, j) => j !== i) })}
+              />
             ))}
-            <Add label={f("catalogAdd")} onClick={() => set({ catalogs: [...(p.catalogs ?? []), { name: "", url: "" }] })} />
+            <Add label={f("catalogAdd")} onClick={() => set({ catalogs: [...catalogs, { name: "", url: "", schemaVersion: "v2" }] })} />
           </Group>
           {input(f("chartRepo"), p.chartRepo, (v) => set({ chartRepo: str(v) }), { hint: f("chartRepoHint"), placeholder: "https://modelsphere.github.io/helm-charts", mono: true })}
           {input(f("chartPath"), p.chartPath, (v) => set({ chartPath: str(v) }), { placeholder: f("chartPathHint"), mono: true })}
@@ -84,16 +142,26 @@ export function ProfileForm({ value: p, onChange, submitted, collapsible }: { va
       )}
 
       {group(
+        "inputs",
+        <SiteInputs label={f("inputs")} hint={f("inputsHint")} value={p.inputs} submitted={submitted} onChange={(inputs) => set({ inputs })} />,
+      )}
+
+      {group("presets", <PresetTable presets={p.presets} onChange={(presets) => set({ presets })} />)}
+
+      {group(
         "routing",
         <>
+          <FloatingField layout="inline" label={f("routeEnabled")} hint={f("routeEnabledHint")}>
+            <Switch aria-label={f("routeEnabled")} checked={!!p.route?.enabled} onCheckedChange={(v) => route({ enabled: v || undefined })} />
+          </FloatingField>
           {input(f("gateway"), p.route?.gateway, (v) => route({ gateway: str(v) }), { hint: f("gatewayHint"), placeholder: "https://llm.example.com", mono: true })}
           <div className="grid grid-cols-2 gap-3">
-            {input(f("nginxConfigMap"), p.route?.nginxConfigMap, (v) => route({ nginxConfigMap: str(v) }), { hint: f("nginxConfigMapHint"), mono: true })}
-            {input(f("nginxService"), p.route?.nginxService, (v) => route({ nginxService: str(v) }), { hint: f("nginxServiceHint"), mono: true })}
-            {input(f("nginxSelector"), p.route?.nginxSelector, (v) => route({ nginxSelector: str(v) }), { mono: true })}
+            {input(f("nginxConfigMap"), p.route?.nginxConfigMap, (v) => route({ nginxConfigMap: str(v) }), { hint: f("nginxConfigMapHint"), placeholder: "namespace/name", mono: true })}
+            {input(f("nginxService"), p.route?.nginxService, (v) => route({ nginxService: str(v) }), { hint: f("nginxServiceHint"), placeholder: "namespace/name", mono: true })}
+            {input(f("nginxSelector"), p.route?.nginxSelector, (v) => route({ nginxSelector: str(v) }), { placeholder: "key=value", mono: true })}
             {input(f("nginxPort"), p.route?.nginxPort, (v) => route({ nginxPort: v.replace(/\D/g, "") ? Number(v.replace(/\D/g, "")) : undefined }), { placeholder: "8080" })}
           </div>
-          {input(f("monitorConfigMap"), p.route?.monitorConfigMap, (v) => route({ monitorConfigMap: str(v) }), { mono: true })}
+          {input(f("monitorConfigMap"), p.route?.monitorConfigMap, (v) => route({ monitorConfigMap: str(v) }), { placeholder: "namespace/name", mono: true })}
         </>,
       )}
 
@@ -139,6 +207,23 @@ export function ProfileForm({ value: p, onChange, submitted, collapsible }: { va
       )}
 
       {group(
+        "pdScale",
+        <div className="grid grid-cols-2 gap-3">
+          {input(f("syncPeriod"), p.pdScale?.syncPeriodSeconds, (v) => pdScale({ syncPeriodSeconds: secs(v) }), { hint: f("syncPeriodHint"), placeholder: "60" })}
+          {input(f("deferTimeout"), p.pdScale?.deferTimeoutSeconds, (v) => pdScale({ deferTimeoutSeconds: secs(v) }), { hint: f("deferTimeoutHint"), placeholder: "600" })}
+        </div>,
+      )}
+
+      {group(
+        "defaults",
+        FEATURES.map((k) => (
+          <FloatingField key={k} layout="inline" label={t(`profile.features.${k}`)} hint={t(`profile.features.${k}Hint`)}>
+            <Switch aria-label={t(`profile.features.${k}`)} checked={featureOn(p.defaults, k)} onCheckedChange={(on) => set({ defaults: withFeature(p.defaults, k, on) })} />
+          </FloatingField>
+        )),
+      )}
+
+      {group(
         "sites",
         <Group label={t("profile.groups.sites")} hint={t("profile.hints.sites")}>
           {(p.sites ?? []).map((s, i) => (
@@ -152,6 +237,121 @@ export function ProfileForm({ value: p, onChange, submitted, collapsible }: { va
         </Group>,
       )}
     </div>
+  );
+}
+
+function CatalogRow({
+  value: c,
+  errors,
+  onChange,
+  onDefault,
+  onRemove,
+  token,
+}: {
+  value: CatalogRepo;
+  errors: { name?: CatalogError; url?: CatalogError };
+  token?: TokenField;
+  onChange: (patch: Partial<CatalogRepo>) => void;
+  onDefault: (on: boolean) => void;
+  onRemove: () => void;
+}) {
+  const t = useT();
+  const f = (k: string) => t(`profile.fields.${k}`);
+  const err = (field: "name" | "url", e?: CatalogError) => e && t(`profile.errors.catalog.${field}.${e}`);
+  return (
+    <div className="grid gap-3 rounded-md border bg-surface-page p-3 sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)]">
+      <FloatingField label={f("catalogName")} required error={err("name", errors.name)}>
+        <FieldInput value={c.name} onChange={(e) => onChange({ name: e.target.value })} placeholder="public" />
+      </FloatingField>
+      <FloatingField label={f("catalogUrl")} required error={err("url", errors.url)}>
+        <FieldInput value={c.url} onChange={(e) => onChange({ url: e.target.value })} placeholder="https://modelsphere.github.io/model-catalog" className="font-mono text-xs" />
+      </FloatingField>
+      {/* Unset is v1, so v1 is written as unset. */}
+      <FloatingField label={f("catalogSchema")}>
+        <FieldSelect
+          value={c.schemaVersion === "v2" ? "v2" : "v1"}
+          onValueChange={(v) => v && onChange({ schemaVersion: v === "v2" ? "v2" : undefined })}
+          options={[
+            { value: "v2", label: f("catalogSchemaV2") },
+            { value: "v1", label: f("catalogSchemaV1") },
+          ]}
+        />
+      </FloatingField>
+      <div className="flex items-center gap-2 px-1">
+        <label className="flex items-center gap-1.5 text-sm whitespace-nowrap">
+          <Checkbox checked={!!c.default} onCheckedChange={(on) => onDefault(!!on)} />
+          {f("catalogDefault")}
+        </label>
+        <label className="flex items-center gap-1.5 text-sm whitespace-nowrap">
+          <Checkbox checked={!!c.writable} onCheckedChange={(on) => onChange({ writable: on ? true : undefined })} />
+          {f("catalogWritable")}
+        </label>
+        <span className="ms-auto">
+          <Remove onClick={onRemove} />
+        </span>
+      </div>
+      {c.writable && token && (
+        <div className="sm:col-span-2">
+          {/* Optional: a writable catalog without a token is shown, not refused. */}
+          <FloatingField
+            label={f("catalogToken")}
+            hint={t("profile.token.hint")}
+            notice={token.value ? undefined : token.dropped ? t("profile.token.dropped") : !token.stored ? t("profile.token.missing") : undefined}
+            error={token.refused && t("profile.token.refused", { error: token.refused })}
+          >
+            <FieldInput type="password" autoComplete="new-password" value={token.value} onChange={(e) => token.onChange(e.target.value)} placeholder={token.stored ? t("profile.token.keep") : undefined} />
+          </FloatingField>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SiteInputs({
+  label,
+  hint,
+  value,
+  submitted,
+  onChange,
+}: {
+  label: string;
+  hint?: string;
+  value?: SiteProfile["inputs"];
+  submitted: boolean;
+  onChange: (v?: SiteProfile["inputs"]) => void;
+}) {
+  const t = useT();
+  const { rows, errors, add, edit, remove } = useSiteInputRows(value, onChange);
+  return (
+    <Group label={label} hint={hint}>
+      {rows.map((r, i) => {
+        const err = submitted ? errors[i] : undefined;
+        return (
+          <div key={i} className="space-y-1">
+            <div className="grid grid-cols-[1fr_1fr_auto] items-center gap-2">
+              <Input
+                value={r.key}
+                aria-invalid={!!err}
+                onChange={(e) => edit(i, { key: e.target.value })}
+                placeholder={t("profile.fields.key")}
+                aria-label={t("profile.fields.key")}
+                className="font-mono text-xs"
+              />
+              <Input
+                value={r.value}
+                onChange={(e) => edit(i, { value: e.target.value })}
+                placeholder={t("profile.fields.value")}
+                aria-label={t("profile.fields.value")}
+                className="font-mono text-xs"
+              />
+              <Remove onClick={() => remove(i)} />
+            </div>
+            {err && <p className="text-xs text-destructive">{t(`profile.errors.input.${err}`)}</p>}
+          </div>
+        );
+      })}
+      <Add label={t("profile.fields.add")} onClick={add} />
+    </Group>
   );
 }
 

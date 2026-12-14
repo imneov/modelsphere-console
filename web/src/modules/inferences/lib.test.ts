@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ObjectResult, Plan, ReleaseStatus, Run } from "@swiss/lib/api";
+import type { AutoscaleState, ObjectResult, Plan, ReleaseStatus, Run } from "@swiss/lib/api";
 import {
   age,
   defaultContainer,
@@ -13,6 +13,7 @@ import {
   revisionRows,
   rowState,
   sloBlocked,
+  sloEnabled,
   visibleTabs,
 } from "@/modules/inferences/lib";
 
@@ -56,6 +57,11 @@ describe("rowState", () => {
   it("calls a row without a status unknown", () => {
     expect(rowState({}).key).toBe("unknown");
   });
+  it("reads an llmsvc row's operator phase over helm's deployed", () => {
+    expect(rowState({ status: "deployed", phase: "Failed" }).key).toBe("failed");
+    expect(rowState({ status: "deployed", phase: "Applying" }).key).toBe("applying");
+    expect(rowState({ phase: "Pending" }).key).toBe("applying");
+  });
 });
 
 describe("releaseState", () => {
@@ -82,9 +88,39 @@ describe("releaseState", () => {
   });
 });
 
+describe("uninstalling wins over the states a disappearing release would otherwise show", () => {
+  const rows: { name: string; d: Parameters<typeof rowState>[0]; key: string }[] = [
+    { name: "a row phase of uninstalling", d: { phase: "uninstalling" }, key: "uninstalling" },
+    { name: "a row phase of uninstalling ahead of helm failed", d: { phase: "uninstalling", status: "failed" }, key: "uninstalling" },
+    { name: "a row phase of uninstalling ahead of helm pending", d: { phase: "uninstalling", status: "pending-upgrade" }, key: "uninstalling" },
+    { name: "helm's own uninstalling status", d: { status: "uninstalling" }, key: "uninstalling" },
+    { name: "helm's uninstalling status ahead of a failed plan", d: { status: "uninstalling", phase: "failed" }, key: "uninstalling" },
+    { name: "helm's uninstalling status ahead of an applying plan", d: { status: "uninstalling", phase: "applying" }, key: "uninstalling" },
+  ];
+  for (const tc of rows) {
+    it(`reads ${tc.name} as uninstalling`, () => {
+      expect(rowState(tc.d)).toEqual({ key: tc.key, tone: "warning" });
+    });
+  }
+
+  const releases: { name: string; s: Partial<ReleaseStatus>; key: string }[] = [
+    { name: "planStatus.phase uninstalling with the helm release already gone", s: { exists: false, ready: 0, total: 0, planStatus: { phase: "uninstalling" } }, key: "uninstalling" },
+    { name: "planStatus.phase uninstalling ahead of a failed helm status", s: { exists: false, ready: 0, total: 0, helmStatus: "failed", planStatus: { phase: "uninstalling" } }, key: "uninstalling" },
+    { name: "planStatus.phase uninstalling ahead of an applying helm status", s: { helmStatus: "pending-upgrade", planStatus: { phase: "uninstalling" } }, key: "uninstalling" },
+    { name: "llmservice.phase uninstalling while pods are still ready", s: { ready: 1, total: 1, llmservice: { phase: "uninstalling" } }, key: "uninstalling" },
+    { name: "llmservice.phase uninstalling ahead of a failed plan and no pods", s: { exists: false, ready: 0, total: 0, planStatus: { phase: "failed" }, llmservice: { phase: "uninstalling" } }, key: "uninstalling" },
+    { name: "helm status uninstalling ahead of no pods", s: { exists: true, ready: 0, total: 0, helmStatus: "uninstalling" }, key: "uninstalling" },
+  ];
+  for (const tc of releases) {
+    it(`reads ${tc.name} as uninstalling`, () => {
+      expect(releaseState(status(tc.s))).toEqual({ key: tc.key, tone: "warning" });
+    });
+  }
+});
+
 describe("tabs", () => {
   it("drops the plan when the release has none", () => {
-    expect(visibleTabs({ plan: false })).toEqual(["overview", "instances", "logs", "events", "resources", "check", "versions", "runs"]);
+    expect(visibleTabs({ plan: false })).toEqual(["overview", "instances", "logs", "events", "resources", "check", "versions"]);
   });
   it("falls back to the overview for a tab this release does not have", () => {
     const tabs = visibleTabs({ plan: true });
@@ -143,6 +179,10 @@ describe("installSteps", () => {
     const steps = installSteps(status({ exists: false, total: 0, ready: 0 }), {}, {});
     expect(steps.map((s) => s.state)).toEqual(["off", "off", "off", "off"]);
   });
+  it("reports uninstalling on the applied step while pods are still leaving", () => {
+    const steps = installSteps(status({ exists: false, total: 0, ready: 0, helmStatus: "failed", planStatus: { phase: "uninstalling" } }), {}, {});
+    expect(steps[0]).toEqual({ key: "applied", state: "wait", detail: "uninstalling" });
+  });
   it("reports a routed release with its backends and route", () => {
     const steps = installSteps(status(), route({ ready: true }) as never, {});
     expect(steps[2]).toEqual({ key: "route", state: "ok", detail: "ready", params: { n: 2, route: "/qwen/" } });
@@ -156,6 +196,115 @@ describe("installSteps", () => {
   });
   it("calls a deleted ModelRoute bad", () => {
     expect(installSteps(status(), route({ missing: true }) as never, {})[2]!.state).toBe("bad");
+  });
+  const pd = (st: Partial<AutoscaleState>): AutoscaleState => ({ namespace: "models", release: "glm", enabled: true, current: 2, ...st });
+  it("reads a PD release's last step from swissd's pass, not the LLMScaler, readable objects or not", () => {
+    expect(installSteps(status(), {}, {}, false, pd({ outcome: "unchanged" }))[3]).toEqual({ key: "pdScale", state: "ok", detail: "steady", params: { n: 2 } });
+    expect(installSteps(status(), {}, {}, true, pd({ outcome: "unchanged" }))[3]!.key).toBe("pdScale");
+    expect(installSteps(status(), {}, {}, false, pd({ enabled: false }))[3]!.key).toBe("scaler");
+  });
+  it("reports a PD scale in flight, a hold, an error and no evaluation yet", () => {
+    const last = (st: Partial<AutoscaleState>) => installSteps(status(), {}, {}, false, pd(st))[3];
+    expect(last({ outcome: "scaled-up", want: 3 })).toEqual({ key: "pdScale", state: "wait", detail: "scaling", params: { cur: 2, want: 3 } });
+    expect(last({ outcome: "held", hold: "role-not-ready" })).toEqual({ key: "pdScale", state: "wait", detail: "held", params: { n: 2, hold: "role-not-ready" } });
+    expect(last({ outcome: "error", error: "boom" })).toEqual({ key: "pdScale", state: "bad", detail: "error", params: { error: "boom" } });
+    expect(last({})).toEqual({ key: "pdScale", state: "wait", detail: "notEvaluated" });
+    const engines = { current: { prefill: 2, decode: 1 }, want: { prefill: 3, decode: 1 } };
+    expect(last({ outcome: "scaled-up", want: 2, pd: engines })).toEqual({ key: "pdScale", state: "wait", detail: "scalingEngines", params: { cur: "2P1D", want: "3P1D" } });
+  });
+
+  const scaler = (conditions: { type: string; status: string; reason?: string; message?: string }[], cur = 1, want = 1) => ({
+    result: { ref: { apiVersion: "v1", kind: "LLMScaler", name: "r" } } as ObjectResult,
+    status: { currentReplicas: cur, desiredReplicas: want, conditions },
+  });
+  const step = (conditions: { type: string; status: string; reason?: string; message?: string }[], cur = 1, want = 1) =>
+    installSteps(status(), {}, scaler(conditions, cur, want) as never)[3];
+
+  it("reads a healthy scaler as steady, including ScalingLimited=False", () => {
+    expect(step([
+      { type: "ScalingActive", status: "True", reason: "DecisionReceived" },
+      { type: "AbleToScale", status: "True", reason: "Synced" },
+      { type: "ScalingLimited", status: "False", reason: "DesiredWithinRange" },
+    ])).toEqual({ key: "scaler", state: "ok", detail: "steady", params: { n: 1 } });
+  });
+  it("calls AbleToScale=False a failure and shows its message", () => {
+    expect(step([
+      { type: "ScalingActive", status: "True", reason: "DecisionReceived" },
+      { type: "AbleToScale", status: "False", reason: "TargetNotFound", message: "deployment demo is gone" },
+    ])).toEqual({ key: "scaler", state: "bad", detail: "failingMessage", params: { reason: "TargetNotFound", message: "deployment demo is gone" } });
+  });
+  it("calls ScalingActive=False a failure", () => {
+    expect(step([
+      { type: "ScalingActive", status: "False", reason: "DecisionUnavailable" },
+      { type: "AbleToScale", status: "True", reason: "Synced" },
+    ])).toEqual({ key: "scaler", state: "bad", detail: "failing", params: { reason: "DecisionUnavailable" } });
+  });
+  it("prefers AbleToScale when it and ScalingActive are both False", () => {
+    expect(step([
+      { type: "ScalingActive", status: "False", reason: "InvalidSpec", message: "bad query" },
+      { type: "AbleToScale", status: "False", reason: "TargetWriteFailed", message: "apiserver rejected the scale" },
+    ])).toEqual({ key: "scaler", state: "bad", detail: "failingMessage", params: { reason: "TargetWriteFailed", message: "apiserver rejected the scale" } });
+  });
+  it("uses the condition type when a failure gives no reason", () => {
+    expect(step([{ type: "AbleToScale", status: "False" }])).toEqual({ key: "scaler", state: "bad", detail: "failing", params: { reason: "AbleToScale" } });
+  });
+  it("does not treat ScalingLimited as a failure", () => {
+    expect(step([
+      { type: "ScalingLimited", status: "False", reason: "DesiredWithinRange" },
+      { type: "SomeOther", status: "False", reason: "Whatever" },
+    ])).toEqual({ key: "scaler", state: "ok", detail: "steady", params: { n: 1 } });
+    expect(step([
+      { type: "ScalingActive", status: "True", reason: "MetricsAvailable" },
+      { type: "AbleToScale", status: "True", reason: "Synced" },
+      { type: "ScalingLimited", status: "True", reason: "TooManyReplicas" },
+    ])).toEqual({ key: "scaler", state: "ok", detail: "steady", params: { n: 1 } });
+  });
+  it("reports a hold as steady even when the replica count has not caught up", () => {
+    for (const reason of ["RolloutInProgress", "ScaleDownSettling", "ScaleDownStabilized"]) {
+      expect(step([
+        { type: "ScalingActive", status: "True", reason: "MetricsAvailable" },
+        { type: "AbleToScale", status: "True", reason },
+      ], 3, 1)).toEqual({ key: "scaler", state: "ok", detail: "steady", params: { n: 3 } });
+    }
+  });
+  it("lets a failure win over a hold", () => {
+    expect(step([
+      { type: "ScalingActive", status: "False", reason: "DecisionUnavailable" },
+      { type: "AbleToScale", status: "True", reason: "ScaleDownStabilized" },
+    ], 3, 1)).toEqual({ key: "scaler", state: "bad", detail: "failing", params: { reason: "DecisionUnavailable" } });
+  });
+  it("treats DeferralTimedOut as a normal scale", () => {
+    expect(step([
+      { type: "ScalingActive", status: "True", reason: "DecisionReceived" },
+      { type: "AbleToScale", status: "True", reason: "DeferralTimedOut" },
+    ], 1, 2)).toEqual({ key: "scaler", state: "wait", detail: "scaling", params: { cur: 1, want: 2 } });
+  });
+  // Operator 0.5.0 sets DecisionAvailable only under the Custom provider, and no condition under Prometheus.
+  it("reads a 0.5.0 scaler with a decision as steady", () => {
+    expect(step([
+      { type: "DecisionAvailable", status: "True", reason: "DecisionReceived", message: "decision server recommends 2 replicas" },
+    ], 2, 2)).toEqual({ key: "scaler", state: "ok", detail: "steady", params: { n: 2 } });
+  });
+  it("calls a 0.5.0 DecisionAvailable=False a failure, with its message", () => {
+    expect(step([
+      { type: "DecisionAvailable", status: "False", reason: "DecisionUnavailable", message: "decision server returned 404" },
+    ])).toEqual({ key: "scaler", state: "bad", detail: "failingMessage", params: { reason: "DecisionUnavailable", message: "decision server returned 404" } });
+  });
+  it("reads a 0.5.0 Prometheus scaler with no conditions from its replicas", () => {
+    expect(step([], 1, 3)).toEqual({ key: "scaler", state: "wait", detail: "scaling", params: { cur: 1, want: 3 } });
+    expect(step([], 3, 3)).toEqual({ key: "scaler", state: "ok", detail: "steady", params: { n: 3 } });
+  });
+  it("fails on AbleToScale=False with its message when ScalingActive is missing", () => {
+    expect(step([
+      { type: "AbleToScale", status: "False", reason: "TargetUnreadable", message: "cannot read deployment demo" },
+    ])).toEqual({ key: "scaler", state: "bad", detail: "failingMessage", params: { reason: "TargetUnreadable", message: "cannot read deployment demo" } });
+  });
+  it("prefers ScalingActive over DecisionAvailable", () => {
+    expect(step([
+      { type: "ScalingActive", status: "True", reason: "MetricsAvailable" },
+      { type: "DecisionAvailable", status: "False", reason: "DecisionUnavailable" },
+      { type: "AbleToScale", status: "True", reason: "Synced" },
+    ])).toEqual({ key: "scaler", state: "ok", detail: "steady", params: { n: 1 } });
   });
 });
 
@@ -192,5 +341,25 @@ describe("defaultContainer", () => {
     expect(defaultContainer([{ name: "init", init: true, state: "terminated" }, { name: "engine", state: "waiting" }, { name: "side", state: "running" }])).toBe("side");
     expect(defaultContainer([{ name: "init", init: true, state: "running" }, { name: "engine", state: "waiting" }])).toBe("engine");
     expect(defaultContainer([])).toBe("");
+  });
+});
+
+describe("sloEnabled", () => {
+  const mkPlan = (layers: Record<string, Record<string, unknown>>): Plan => ({
+    apiVersion: "plan.swiss/v1",
+    release: { name: "m", namespace: "ns" },
+    source: { model: "m", variant: "v" },
+    chart: { name: "vllm", version: "1.0.0" },
+    engine: "vllm",
+    profile: "p",
+    hash: "h",
+    layers,
+  });
+
+  it("respects layer precedence when a later layer disables modelRoute.slo", () => {
+    expect(sloEnabled(mkPlan({ catalog: { modelRoute: { slo: { enabled: true } } }, form: { sloRequirement: { enabled: false } }, edit: { modelRoute: { slo: { enabled: false } } } }))).toBe(false);
+    expect(sloEnabled(mkPlan({ catalog: { modelRoute: { slo: { enabled: true } } }, edit: { modelRoute: { slo: null } } }))).toBe(false);
+    expect(sloEnabled(mkPlan({ catalog: { modelRoute: { slo: { enabled: false } } }, edit: { modelRoute: { slo: { enabled: true } } } }))).toBe(true);
+    expect(sloEnabled(mkPlan({ form: { sloRequirement: { enabled: true } } }))).toBe(true);
   });
 });

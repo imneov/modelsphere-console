@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Button, DataSelect, FieldHint, Switch, cn } from "@modelsphere/ui";
+import { LoadingBlock, Button, DataSelect, FieldHint, Switch, cn } from "@modelsphere/ui";
 import { Download, RefreshCw } from "lucide-react";
 import { CopyButton } from "@/shell";
+import { usePollOptions } from "@swiss/lib/polling";
 import { useT } from "@/modules/inferences/i18n";
 import { defaultContainer, ofRelease } from "@/modules/inferences/lib";
 import { workloadApi } from "@/modules/inferences/workload-api";
@@ -26,11 +27,13 @@ export function Logs({ namespace, release, statusPods, initialPod }: { namespace
   const [follow, setFollow] = useState(false);
   const pre = useRef<HTMLPreElement>(null);
   const atBottom = useRef(true);
+  const listPoll = usePollOptions(15_000);
+  const logPoll = usePollOptions(5_000, follow);
 
   const list = useQuery({
     queryKey: ["k8s-pods", namespace, release],
     queryFn: () => workloadApi.pods(namespace, release),
-    refetchInterval: 15_000,
+    ...listPoll,
     retry: false,
   });
   const listed = (list.data?.items ?? []).filter((p) => ofRelease(p.name, release, statusPods));
@@ -43,7 +46,7 @@ export function Logs({ namespace, release, statusPods, initialPod }: { namespace
     queryKey: ["k8s-log", namespace, pod, container, lines, since, previous],
     queryFn: () => workloadApi.log(namespace, pod, { container, tailLines: lines, sinceSeconds: since, previous }),
     enabled: !!pod && !!container,
-    refetchInterval: follow ? 5_000 : false,
+    ...logPoll,
     retry: false,
   });
 
@@ -52,7 +55,7 @@ export function Logs({ namespace, release, statusPods, initialPod }: { namespace
     if (el && atBottom.current) el.scrollTop = el.scrollHeight;
   }, [log.data]);
 
-  if (list.isPending) return <p className="text-sm text-muted-foreground">{t("common:status.loading")}</p>;
+  if (list.isPending) return <LoadingBlock className="min-h-16 bg-transparent" />;
   if (!pods.length && !list.error) return <p className="rounded-lg border border-dashed p-6 text-sm text-muted-foreground">{t("logs.noPods")}</p>;
 
   const text = log.data ?? "";

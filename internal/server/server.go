@@ -21,6 +21,7 @@ import (
 	"github.com/modelsphere/console/internal/cluster"
 	"github.com/modelsphere/console/internal/config"
 	"github.com/modelsphere/console/internal/iam"
+	"github.com/modelsphere/console/internal/pluginregistry"
 	"github.com/modelsphere/console/internal/router"
 )
 
@@ -36,24 +37,43 @@ type Server struct {
 	store  *iam.Store
 	authz  *iam.Authorizer
 
-	router   *router.Router
-	registry *prometheus.Registry
-	models   *modelIndex
+	router           *router.Router
+	registry         *prometheus.Registry
+	models           *modelIndex
+	gatewayTransport http.RoundTripper
 
 	targetsOnce sync.Once
 	targets     map[string]targetResolver
 
-	draining atomic.Bool
+	draining          atomic.Bool
+	plugins           PluginRegistry
+	stackOps          StackOps
+	proxyTransports   transportPool
+	sessionRouterOnce sync.Once
+	sessionRouter     *router.Router
+}
+
+// PluginRegistry is the read side of plugin registrations. The running Console
+// uses pluginregistry.Registry; tests supply a static snapshot.
+type PluginRegistry interface {
+	Entries() []*pluginregistry.Entry
+	StandaloneRoutes() []pluginregistry.Route
+	Ready() bool
+	Run(context.Context)
 }
 
 func New(cfg *config.Config, kube *cluster.Kube, log *slog.Logger, version string) *Server {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
-	return &Server{cfg: cfg, kube: kube, log: log, version: version, registry: reg, models: newModelIndex(log)}
+	gwTransport := cluster.NewServiceTransport(kube, nil)
+	return &Server{cfg: cfg, kube: kube, log: log, version: version, registry: reg, gatewayTransport: gwTransport, models: newModelIndex(log, gwTransport)}
 }
 
 // SetWeb installs the SPA filesystem. Without one, console is API only.
 func (s *Server) SetWeb(f fs.FS) { s.web = f }
+
+// SetPluginRegistry installs the CR-backed registration observer.
+func (s *Server) SetPluginRegistry(registry PluginRegistry) { s.plugins = registry }
 
 // SetIAM installs the identity kernel: the user store, the token signer, and
 // the login authenticator. Without it, /oauth and /api/iam are unavailable and
@@ -78,6 +98,8 @@ func (s *Server) EnableRouter(store *router.Store) {
 		backend = routerBackend{s: s, name: s.cfg.Router.Backend, resolve: resolve}
 	}
 	s.router = router.New(store, backend, maxBody, s.log, s.registry)
+	s.router.SetSessionAuth(s.v1SessionAuth)
+	s.router.SetTransport(s.gatewayTransport)
 }
 
 // MetricsHandler serves the Prometheus metrics, on their own listener.
@@ -92,36 +114,48 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
+	mux.HandleFunc("GET /plugins/index.json", s.handlePluginIndex)
+	mux.HandleFunc("GET /plugins/{group}/{apiVersion}/{name}/{hash}/{asset...}", s.handleContentAddressedPluginAsset)
+	mux.HandleFunc("GET /plugins/{id}", http.NotFound)
+	mux.HandleFunc("GET /plugins/{id}/{asset...}", s.handlePluginAsset)
+	mux.HandleFunc("/plugins", http.NotFound)
+	mux.HandleFunc("/plugins/", http.NotFound)
 
 	if s.authn != nil {
 		mux.HandleFunc("POST /oauth/token", s.handleToken)
-		mux.HandleFunc("GET /api/me", s.handleMe)
-		mux.HandleFunc("POST /api/me/password", s.handleChangeOwnPassword)
-		mux.HandleFunc("GET /api/iam/users", s.handleListUsers)
-		mux.HandleFunc("POST /api/iam/users", s.handleCreateUser)
-		mux.HandleFunc("GET /api/iam/users/{name}", s.handleGetUser)
-		mux.HandleFunc("PUT /api/iam/users/{name}", s.handleUpdateUser)
-		mux.HandleFunc("DELETE /api/iam/users/{name}", s.handleDeleteUser)
+		mux.HandleFunc("GET /oapis/console.modelsphere.dev/v1alpha1/me", s.handleMe)
+		mux.HandleFunc("GET /oapis/console.modelsphere.dev/v1alpha1/capabilities", s.handleCapabilities)
+		mux.HandleFunc("POST /oapis/console.modelsphere.dev/v1alpha1/me/password", s.handleChangeOwnPassword)
 
-		mux.HandleFunc("GET /api/iam/roles", s.handleListRoles)
-		mux.HandleFunc("POST /api/iam/roles", s.handleCreateRole)
-		mux.HandleFunc("GET /api/iam/roles/{name}", s.handleGetRole)
-		mux.HandleFunc("PUT /api/iam/roles/{name}", s.handleUpdateRole)
-		mux.HandleFunc("DELETE /api/iam/roles/{name}", s.handleDeleteRole)
+		mux.HandleFunc("GET /oapis/iam.theriseunion.io/v1alpha1/users", s.handleListUsers)
+		mux.HandleFunc("POST /oapis/iam.theriseunion.io/v1alpha1/users", s.handleCreateUser)
+		mux.HandleFunc("GET /oapis/iam.theriseunion.io/v1alpha1/users/{name}", s.handleGetUser)
+		mux.HandleFunc("PUT /oapis/iam.theriseunion.io/v1alpha1/users/{name}", s.handleUpdateUser)
+		mux.HandleFunc("DELETE /oapis/iam.theriseunion.io/v1alpha1/users/{name}", s.handleDeleteUser)
 
-		mux.HandleFunc("GET /api/iam/rolebindings", s.handleListRoleBindings)
-		mux.HandleFunc("POST /api/iam/rolebindings", s.handleCreateRoleBinding)
-		mux.HandleFunc("DELETE /api/iam/rolebindings/{name}", s.handleDeleteRoleBinding)
+		mux.HandleFunc("GET /oapis/iam.theriseunion.io/v1alpha1/iamroles", s.handleListRoles)
+		mux.HandleFunc("POST /oapis/iam.theriseunion.io/v1alpha1/iamroles", s.handleCreateRole)
+		mux.HandleFunc("GET /oapis/iam.theriseunion.io/v1alpha1/iamroles/{name}", s.handleGetRole)
+		mux.HandleFunc("PUT /oapis/iam.theriseunion.io/v1alpha1/iamroles/{name}", s.handleUpdateRole)
+		mux.HandleFunc("DELETE /oapis/iam.theriseunion.io/v1alpha1/iamroles/{name}", s.handleDeleteRole)
 
-		mux.HandleFunc("GET /api/iam/loginrecords", s.handleListLoginRecords)
+		mux.HandleFunc("GET /oapis/iam.theriseunion.io/v1alpha1/iamrolebindings", s.handleListRoleBindings)
+		mux.HandleFunc("POST /oapis/iam.theriseunion.io/v1alpha1/iamrolebindings", s.handleCreateRoleBinding)
+		mux.HandleFunc("DELETE /oapis/iam.theriseunion.io/v1alpha1/iamrolebindings/{name}", s.handleDeleteRoleBinding)
 
-		// Federation: everything under a backend prefix. Needs the authorizer,
-		// hence inside this block.
-		s.mountBackends(mux)
+		mux.HandleFunc("GET /oapis/iam.theriseunion.io/v1alpha1/loginrecords", s.handleListLoginRecords)
+		s.mountStackOps(mux)
+
+		// Control-plane backends are served exclusively via ReverseProxy CRs;
+		// inference data plane is unified under /v1/* with router metadata under
+		// /oapis/router.modelsphere.dev/v1alpha1/*.
+		s.mountRouterMetadata(mux)
 		s.mountWorkload(mux)
 
 		if s.router != nil {
 			s.mountRouter(mux)
+		} else if inf := s.sessionInferenceRouter(); inf != nil {
+			mux.Handle("/v1/", inf)
 		}
 	}
 
@@ -130,10 +164,13 @@ func (s *Server) Handler() http.Handler {
 		// is an ambiguous pair that ServeMux refuses. spa enforces GET/HEAD.
 		mux.HandleFunc("/", s.spa)
 	}
-	return s.recover(s.logRequests(s.authenticate(s.requirePasswordReset(mux))))
+	return s.recover(s.logRequests(s.skipAuthReverseProxies(s.authenticate(s.requirePasswordReset(s.pluginBackends(pluginPaths(mux)))))))
 }
 
 func (s *Server) Run(ctx context.Context) error {
+	if s.plugins != nil {
+		go s.plugins.Run(ctx)
+	}
 	srv := &http.Server{
 		Addr:              s.cfg.Server.Addr,
 		Handler:           s.Handler(),
@@ -183,6 +220,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if s.plugins != nil && !s.plugins.Ready() {
+		writeError(w, http.StatusServiceUnavailable, "loading plugin registrations")
+		return
+	}
 	if s.draining.Load() {
 		writeError(w, http.StatusServiceUnavailable, "draining")
 		return
@@ -216,6 +257,9 @@ type statusRecorder struct {
 	http.ResponseWriter
 	status int
 }
+
+// Unwrap lets ResponseController preserve WebSocket upgrades through logging.
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code

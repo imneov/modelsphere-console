@@ -45,6 +45,63 @@ describe("playground api.models", () => {
   });
 });
 
+describe("playground api.targets", () => {
+  it("combines ModelFleet services with gateway routes and still works when deployments fail", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input.includes("/swiss.modelsphere.dev/")) {
+          return new Response(JSON.stringify({ error: "forbidden" }), { status: 403 });
+        }
+        if (input.includes("/router.modelsphere.dev/v1alpha1/routes")) {
+          return new Response(JSON.stringify({ routes: [{ route: "qwen-trial", models: ["qwen-trial"] }] }), { status: 200 });
+        }
+        if (input.includes("/inference-fleets.modelsphere.dev/v1alpha1/model-fleets")) {
+          return new Response(
+            JSON.stringify({
+              namespace: "llm-route",
+              items: [
+                {
+                  metadata: { name: "qwen-trial", namespace: "llm-route" },
+                  spec: { modelName: "qwen-trial", members: [{ name: "m1", backend: { modelRouteRef: "qwen-trial" } }] },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }),
+    );
+
+    const targets = await api.targets();
+    expect(targets).toHaveLength(1);
+    expect(targets[0]).toMatchObject({ kind: "fleet", serviceName: "qwen-trial", route: "qwen-trial", model: "qwen-trial", ready: true });
+  });
+
+  it("falls back cleanly to deployments when the inference-fleets plugin is unavailable", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input.includes("/swiss.modelsphere.dev/")) {
+          return new Response(
+            JSON.stringify({ deployments: [{ release: "a", namespace: "ns", revision: 1, model: "qwen", route: "route-a" }] }),
+            { status: 200 },
+          );
+        }
+        if (input.includes("/router.modelsphere.dev/v1alpha1/routes")) {
+          return new Response(JSON.stringify({ routes: [{ route: "route-a", models: ["Qwen"] }] }), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      }),
+    );
+
+    const targets = await api.targets();
+    expect(targets).toHaveLength(1);
+    expect(targets[0]).toMatchObject({ kind: "deployment", release: "a", route: "route-a", model: "Qwen", ready: true });
+  });
+});
+
 describe("playground api.streamChat", () => {
   it("sends the turn, the parameters and the conversation id", async () => {
     const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => sse([`data: [DONE]\n\n`]));
@@ -52,7 +109,7 @@ describe("playground api.streamChat", () => {
     await call(() => {});
 
     const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe("/api/llm/v1/chat/completions");
+    expect(url).toBe("/v1/chat/completions");
     const headers = new Headers(init?.headers);
     // The gateway pins a conversation to one backend on this header.
     expect(headers.get("X-Session-Id")).toBe("conv-1");
@@ -68,6 +125,26 @@ describe("playground api.streamChat", () => {
       top_p: 0.9,
       max_tokens: 64,
     });
+  });
+
+  it("sends a custom API key without session cookies when provided", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => sse([`data: [DONE]\n\n`]));
+    vi.stubGlobal("fetch", fetchMock);
+    await api.streamChat({
+      messages,
+      params,
+      sessionId: "conv-2",
+      apiKey: "ms_0123456789abcdef_0123456789abcdef0123456789abcdef",
+      signal: new AbortController().signal,
+      onDelta: () => {},
+    });
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/v1/chat/completions");
+    expect(init?.credentials).toBe("omit");
+    const headers = new Headers(init?.headers);
+    expect(headers.get("Authorization")).toBe("Bearer ms_0123456789abcdef_0123456789abcdef0123456789abcdef");
+    expect(headers.get("X-Session-Id")).toBe("conv-2");
   });
 
   it("stops sending parameters that were cleared", async () => {

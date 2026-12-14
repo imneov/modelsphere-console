@@ -1,13 +1,13 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Badge, ResourceTable, Tabs, TabsContent, TabsList, TabsTrigger, type ResourceColumn, type ResourceRowAction } from "@modelsphere/ui";
+import { LoadingBlock, Badge, ResourceTable, Tabs, TabsContent, TabsList, TabsTrigger, type ResourceColumn, type ResourceRowAction } from "@modelsphere/ui";
 import { formatDateTime } from "@/shell";
 import { api } from "@swiss/lib/api";
 import { useT } from "@/modules/inferences/i18n";
 import { modelLine, revisionRows, type RevisionRow } from "@/modules/inferences/lib";
 import { RollbackSheet } from "@/modules/inferences/components/RollbackSheet";
 
-export function Versions({ namespace, release, canRollBack }: { namespace: string; release: string; canRollBack: boolean }) {
+export function Versions({ namespace, release, rollbackBlocked }: { namespace: string; release: string; rollbackBlocked: string | false }) {
   const t = useT();
   const [rollingBack, setRollingBack] = useState<number | null>(null);
   const revisions = useQuery({
@@ -35,13 +35,13 @@ export function Versions({ namespace, release, canRollBack }: { namespace: strin
       ),
     },
     { key: "model", title: t("versions.columns.model"), render: (r) => modelLine(r) || "-" },
-    { key: "chart", title: t("versions.columns.chart"), width: 180, render: (r) => r.chart || "-" },
-    { key: "time", title: t("versions.columns.time"), width: 170, render: (r) => (r.run ? formatDateTime(r.run.endedAt) : "-") },
-    { key: "actor", title: t("versions.columns.actor"), width: 120, render: (r) => r.run?.actor || "-" },
+    { key: "chart", title: t("versions.columns.chart"), width: 132, render: (r) => r.chart || "-" },
+    { key: "time", title: t("versions.columns.time"), width: 162, render: (r) => (r.run ? formatDateTime(r.run.endedAt) : "-") },
+    { key: "actor", title: t("versions.columns.actor"), width: 96, render: (r) => r.run?.actor || "-" },
     {
       key: "note",
       title: t("versions.columns.note"),
-      render: (r) => (r.run?.note ? <span className="line-clamp-2 text-muted-foreground" title={r.run.note}>{r.run.note}</span> : "-"),
+      render: (r) => (r.run?.note ? <span className="block truncate text-muted-foreground" title={r.run.note}>{r.run.note}</span> : "-"),
     },
   ];
 
@@ -50,7 +50,7 @@ export function Versions({ namespace, release, canRollBack }: { namespace: strin
       key: "rollback",
       label: t("actions.rollback"),
       onClick: (r) => setRollingBack(r.revision),
-      disabled: (r) => (r.current ? t("disabled.current") : !canRollBack ? t("disabled.readOnly") : false),
+      disabled: (r) => (r.current ? t("disabled.current") : rollbackBlocked),
     },
   ];
 
@@ -61,7 +61,7 @@ export function Versions({ namespace, release, canRollBack }: { namespace: strin
       title={t("versions.title")}
       titleSummary={t("versions.hint")}
       data={rows}
-      loading={revisions.isPending}
+      loading={revisions.isFetching}
       error={revisions.error}
       onRetry={() => void revisions.refetch()}
       rowKey="revision"
@@ -81,11 +81,11 @@ function RevisionValues({ namespace, release, revision }: { namespace: string; r
     queryKey: ["revisionValues", namespace, release, revision],
     queryFn: () => api.revisionValues(namespace, release, revision),
   });
-  if (values.isPending) return <p className="text-sm text-muted-foreground">{t("common:status.loading")}</p>;
-  if (values.error) return <p className="text-sm text-destructive">{values.error.message}</p>;
+  if (values.isPending) return <LoadingBlock className="min-h-16 bg-transparent" />;
+  if (values.error) return <p className="p-4 text-sm text-destructive">{values.error.message}</p>;
   const v = values.data;
   return (
-    <Tabs defaultValue="supplied" className="gap-2">
+    <Tabs defaultValue="supplied" className="gap-2 p-4">
       <TabsList>
         <TabsTrigger value="supplied">{t("versions.supplied")}</TabsTrigger>
         <TabsTrigger value="all">{t("versions.all")}</TabsTrigger>

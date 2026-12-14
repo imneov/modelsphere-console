@@ -1,7 +1,43 @@
 import { useState } from "react";
-import { ChevronDown, Plus, X } from "lucide-react";
-import type { ClusterInfo, Plan, PlanRequest, Variant } from "@swiss/lib/api";
+import { ChevronDown, Plus, RefreshCw, RotateCcw, TriangleAlert, X } from "lucide-react";
+import type { ApplyFlags, ClusterInfo, GPUSpec, Input as CatalogInput, Node, Plan, PlanRequest, Preset, ProfileResponse, SiteInput, Variant } from "@swiss/lib/api";
 import { cn } from "@swiss/lib/utils";
+import { cacheFieldError, type CacheCard, type CacheDefaults } from "@swiss/lib/cache";
+import { pickableProducts, productChoices, unlistedProducts, type GPUCapacity } from "@swiss/lib/gpu";
+import { CHECK_MS, INPUTS_ANNOTATION, filledSiteAnswers, inputAnnotations, inputError, inputProblem, parseInputRecords, releaseInputState, rememberable, setInputOverrides, type DroppedInput, type InputChoice, type InputRow } from "@swiss/lib/inputs";
+import { useDebounced } from "@swiss/lib/useDebounced";
+import { PRODUCT_KEY, editRule, listLabel, setAffinity, type AffinityRule } from "@swiss/lib/affinity";
+import { envBase, withEnv, withPreset } from "@swiss/lib/formLayer";
+import { applyImageEdits, imageEditsFromLayer, imagePatch, imageRows, imageText, joinImage, slotImageChoices, type ImageEdit, type ImageSlot, type SlotImageChoice } from "@swiss/lib/imageSlots";
+import {
+  affinityRulesForForm,
+  applyPdOverrides,
+  canonicalizeProducts,
+  emptyPdOverrides,
+  gpuSpecForRole,
+  pdFromLayer,
+  pdRoleCapacity,
+  PD_ROLES,
+  type PdInfo,
+  type PdOverrides,
+  type PdRole,
+  type PdRoleInfo,
+} from "@swiss/lib/pdRoles";
+import {
+  applyResourceEdits,
+  deriveResourceEdits,
+  emptyResourceEdits,
+  gpuRequestSummary,
+  seedFormResources,
+  useResourceRows,
+  type CustomResourceRow,
+  type HelmResources,
+  type ResourceEdits,
+} from "@swiss/lib/resources";
+import { toYaml } from "@swiss/lib/yaml";
+import { FEATURES, featureOn } from "@swiss/lib/profile";
+import { layersOf } from "@swiss/components/Provenance";
+import { Select as SourceSelect } from "@swiss/components/ChartVersion";
 import {
   DIRECTIVES,
   DIRECTIVES_BY_KEY,
@@ -25,12 +61,30 @@ export interface Toleration {
   operator: "Exists" | "Equal";
   value: string;
   effect: string;
+  // The toleration as the release's form layer has it, sent as is while the
+  // fields still match it: keys no field shows, tolerationSeconds, survive.
+  raw?: Record<string, unknown>;
 }
 
 export interface Form {
   edits: string;
   gpuProducts: string[];
+  // The resource picked among the vendor's; empty lets swissd pick.
+  gpuResource: string;
+  // Request/limit overrides for chart and site resource rows. Empty keeps the default.
+  resources: ResourceEdits;
+  // Operator-added resource rows, in the order they were added. A blank row
+  // stays here until removed; plan time folds non-empty ones into resources.
+  customResources: CustomResourceRow[];
+  // Per-role PD scheduling overrides (prefill / decode) when pd.enabled && !pd.colocate.
+  pd: PdOverrides;
   tolerations: Toleration[];
+  // A site profile preset, by name, merged into a deploy's form values. An
+  // upgrade has none: the release's form layer already carries its values.
+  preset: string;
+  // The rules the release's form layer's affinities carry, on an upgrade:
+  // each one edited or removed in place.
+  affinity: AffinityRule[];
   priorityClassName: string;
   schedulerName: string;
   cart: boolean;
@@ -38,22 +92,24 @@ export interface Form {
   slo: boolean;
   serviceMonitor: boolean;
   namespace: string;
-  // createNamespace is composed into the plan as helmfile's createNamespace:
-  // helm creates the namespace, and the plan is where that is declared. The
-  // site profile may already say so, in which case this adds nothing.
+  // createNamespace: the install creates the namespace. applyFlags sends it
+  // with the install, and planRequest the deprecated createNamespace beside
+  // it, for a swissd older than applyFlags.
   createNamespace: boolean;
   serviceId: string;
   localPath: string;
+  // By chart path, as typed. Empty is the row's answer (InputRow).
+  inputs: Record<string, string>;
   scaler: boolean;
   // The LLMScaler's bounds. Empty leaves the chart's own.
   scalerMin: string;
   scalerMax: string;
   replicaCount: string;
   route: string;
-  // image is repository:tag for this deploy alone. Empty is the site's answer,
-  // which is the mirror when one is configured -- the switch beside the field
-  // is a view of this one value, so the two cannot name different registries.
-  image: string;
+  // Image overrides by values path. The engine is "image": a map slot stores
+  // {repository, tag}, a string slot stores the string. formFromPlan seeds every
+  // image the release's form layer set; an empty value drops that override.
+  images: Record<string, ImageEdit>;
   // Named model-route knobs. Empty number fields leave chart defaults.
   exposeRoutedPeer: boolean;
   backendMaxConcurrency: string;
@@ -69,12 +125,31 @@ export interface Form {
   monitor: boolean;
   monitorModel: string;
   monitorGpuType: string;
+  // The sglang chart's compile cache. Empty fields leave the site's, else the
+  // chart's.
+  cache: boolean;
+  cacheHostPath: string;
+  cacheHostPathSuffix: string;
+  cacheHistoryLimit: string;
+  cacheMaxSlots: string;
+  // Apply without checking the values against the chart's values.schema.json:
+  // the way out for a variant carrying a key its chart's schema refuses, or a
+  // site's cache on a chart without one. Not composed: applyFlags sends it
+  // with the diff and the apply. The swiss pages leave it off and ask in the
+  // apply dialog instead.
+  skipSchemaValidation: boolean;
 }
 
 export const EMPTY: Form = {
   edits: "",
   gpuProducts: [],
+  gpuResource: "",
+  resources: emptyResourceEdits(),
+  customResources: [],
+  pd: emptyPdOverrides(),
   tolerations: [],
+  preset: "",
+  affinity: [],
   priorityClassName: "",
   schedulerName: "",
   cart: true,
@@ -85,12 +160,13 @@ export const EMPTY: Form = {
   createNamespace: false,
   serviceId: "",
   localPath: "",
+  inputs: {},
   scaler: true,
   scalerMin: "",
   scalerMax: "",
   replicaCount: "",
   route: "",
-  image: "",
+  images: {},
   exposeRoutedPeer: true,
   backendMaxConcurrency: "",
   cartMaxLoad: "",
@@ -102,7 +178,57 @@ export const EMPTY: Form = {
   monitor: true,
   monitorModel: "",
   monitorGpuType: "",
+  cache: false,
+  cacheHostPath: "",
+  cacheHostPathSuffix: "",
+  cacheHistoryLimit: "",
+  cacheMaxSlots: "",
+  skipSchemaValidation: false,
 };
+
+// The switches swissd gives a default for, by chart section.
+const DEFAULTED_SWITCHES = { modelRoute: "modelRoute", scaler: "scaler", cart: "cart", slo: "sloRequirement", serviceMonitor: "serviceMonitor", cache: "cache" } as const;
+type DefaultedSwitch = keyof typeof DEFAULTED_SWITCHES;
+export type SwitchDefaults = Partial<Pick<Form, DefaultedSwitch>>;
+
+// switchDefaults is where a fresh deploy's switches start: the variant's own
+// <section>.enabled where it sets one, else the site's resolved default from
+// /api/profile. modelRoute is the site's alone, as compose has it, and a site
+// cache that is on wins over the variant's, since its layer is the higher one.
+// A switch neither names keeps EMPTY's.
+export function switchDefaults(site: Record<string, boolean> | undefined, values: Record<string, unknown> | undefined): SwitchDefaults {
+  const out: SwitchDefaults = {};
+  for (const [field, section] of Object.entries(DEFAULTED_SWITCHES) as [DefaultedSwitch, string][]) {
+    const v = section === "modelRoute" ? undefined : values?.[section];
+    const own = v && typeof v === "object" ? (v as Record<string, unknown>).enabled : undefined;
+    const on = section === "cache" && site?.cache ? true : typeof own === "boolean" ? own : site?.[section];
+    if (typeof on === "boolean") out[field] = on;
+  }
+  return out;
+}
+
+// siteSwitchDefaults is the site half of switchDefaults: defaults.features with
+// unset as on, the rule the profile editor shows, modelRoute from route.enabled
+// and cache from cache.enabled. Undefined when the profile is unread or does
+// not parse.
+export function siteSwitchDefaults(r: ProfileResponse | undefined): Record<string, boolean> | undefined {
+  const p = r?.profile;
+  if (!p) return undefined;
+  return { ...Object.fromEntries(FEATURES.map((k) => [k, featureOn(p.defaults, k)])), modelRoute: !!p.route?.enabled, cache: !!p.cache?.enabled };
+}
+
+// reseed moves the switches from prev's defaults to next's, keeping any
+// the operator has flipped since. It returns form itself when nothing moves.
+export function reseed(form: Form, prev: SwitchDefaults, next: SwitchDefaults): Form {
+  let out = form;
+  for (const field of Object.keys(DEFAULTED_SWITCHES) as DefaultedSwitch[]) {
+    const want = next[field] ?? EMPTY[field];
+    if (form[field] === (prev[field] ?? EMPTY[field]) && form[field] !== want) {
+      out = { ...out, [field]: want };
+    }
+  }
+  return out;
+}
 
 export function DeploySettings({
   form,
@@ -111,9 +237,22 @@ export function DeploySettings({
   serviceIdPlaceholder,
   localPathDefault,
   localPathPlaceholder,
+  inputs,
+  droppedInputs,
   image,
+  imageMirror,
+  slots,
+  slotsError,
+  resources,
+  pd,
+  nodes,
+  gpuSpecs,
+  gpuVendor,
   supportedGPUs,
   clusterGPUs,
+  gpuResources,
+  capacity,
+  cache,
   // Upgrade locks the namespace: it names the helm release being upgraded, and
   // changing it does not move the release, it installs a second one.
   lockIdentity = false,
@@ -121,6 +260,9 @@ export function DeploySettings({
   // archived plan verbatim, so an editable field beside it would promise a
   // change that the rollback would then not make.
   readOnly = false,
+  remember,
+  onRemember,
+  presets,
 }: {
   form: Form;
   onChange: (patch: Partial<Form>) => void;
@@ -131,17 +273,47 @@ export function DeploySettings({
   // a field with.
   localPathDefault?: string;
   localPathPlaceholder?: string;
+  inputs?: InputRow[];
+  // Old answers the new variant no longer accepts, shown above the input rows.
+  droppedInputs?: DroppedInput[];
   // The engine image the catalog pins, and what the site's mirror rewrites it
   // to. Equal when this site mirrors nothing, which is when there is no rewrite
   // to offer a choice about.
   image?: { catalog: string; site: string };
+  // Site profile's registry.mirror so non-engine image slots also offer mirror vs default.
+  imageMirror?: string;
+  // Every image the chart renders, from the compose dry run. Absent until that
+  // returns; the engine row still shows from `image`.
+  slots?: ImageSlot[];
+  slotsError?: Error | null;
+  // Effective top-level resources and model GPU request from the compose dry run.
+  resources?: HelmResources;
+  // Effective PD role configuration from dry-run helmValues (or deployed plan).
+  pd?: PdInfo;
+  nodes?: Node[];
+  gpuSpecs?: GPUSpec[];
+  gpuVendor?: string;
   lockIdentity?: boolean;
   readOnly?: boolean;
-  // Products the chosen variant declares, and those a node in this cluster
-  // actually reports. The intersection is what is worth offering.
+  // Products the chosen variant declares, and those this cluster reports on
+  // nodes of the variant's vendor. Every one of the second is offered; one the
+  // first does not name is marked, and selecting it is a forced deploy.
   supportedGPUs?: string[];
   clusterGPUs?: string[];
+  // The resources the site lists for the variant's vendor, its default first;
+  // absent for a variant without GPUs or a profile this page cannot read.
+  gpuResources?: string[];
+  // What the picked resource and products can land on; absent without GPUs.
+  capacity?: CapacityProps;
+  cache?: CacheCard;
+  // Which typed answers to save to the site profile once the deploy applies; absent where it cannot be saved.
+  remember?: Record<string, boolean>;
+  onRemember?: (key: string, on: boolean) => void;
+  // The site profile's presets, on a deploy.
+  presets?: Record<string, Preset>;
 }) {
+  const checked = useDebounced(form.inputs, CHECK_MS);
+  const picked = presets?.[form.preset];
   const set =
     (k: keyof Form) =>
     (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
@@ -235,6 +407,66 @@ export function DeploySettings({
             />
           </Row>
 
+          {!!droppedInputs?.length && (
+            <div className="flex items-start gap-2 py-2.5 text-sm text-warning">
+              <TriangleAlert className="mt-0.5 size-4 shrink-0" />
+              <div className="min-w-0 space-y-1">
+                {droppedInputs.map((d) => (
+                  <p key={d.key} className="break-all">
+                    {d.reason === "deprecated" ? "No longer an input" : "Does not match this variant"}: {d.key}
+                    {d.value ? ` (${d.value})` : ""}
+                  </p>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {inputs?.map((row) => {
+            const { input, answer, from, choices, site } = row;
+            const value = form.inputs[input.key] ?? "";
+            const typed = checked[input.key] ?? "";
+            const error = inputError({ input, answer }, typed);
+            const problem = error === "required" ? "required" : error && inputProblem(input, typed.trim() || answer || "");
+            return (
+              <Row
+                key={input.key}
+                label={input.title}
+                note={
+                  row.release !== undefined && value.trim() === row.release
+                    ? "the release's answer, kept unless you change it"
+                    : from === "site"
+                      ? "the site profile's answer, unless you change it"
+                      : from === "variant"
+                        ? "the variant's default, unless you change it"
+                        : "unanswered: the variant has no default, and the site profile no answer"
+                }
+                hint={input.description ? `${input.description} (${input.key})` : input.key}
+                aside={`e.g. ${String(input.example)}`}
+              >
+                <div className="min-w-0 flex-1">
+                  <Suggest
+                    value={value}
+                    onChange={(v) => onChange({ inputs: { ...form.inputs, [input.key]: v } })}
+                    suggestion={answer}
+                    placeholder={answer}
+                    invalid={!!error}
+                    choices={choices?.map((c) => ({ value: c.answer, label: FROM[c.from] }))}
+                  />
+                  {problem && <p className="mt-1 text-[11px] text-destructive">{problem}</p>}
+                  {remember && onRemember && rememberable(row, typed) && (
+                    <label className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                      <input type="checkbox" className="size-3.5 accent-primary" checked={!!remember[input.key]} onChange={(e) => onRemember(input.key, e.target.checked)} />
+                      <HoverHint text="Every variant that declares this key, for any model, will take it.">
+                        <span>Save to the site profile</span>
+                      </HoverHint>
+                      {site && <span className="break-all">· replaces the site's answer {site.written}</span>}
+                    </label>
+                  )}
+                </div>
+              </Row>
+            );
+          })}
+
           <Row
             label="Autoscale"
             note="on by default — an LLMScaler owns the replica count between min and max; empty keeps the chart's bounds"
@@ -287,13 +519,13 @@ export function DeploySettings({
             />
           </Row>
 
-          {/* A property of the plan, not of the apply: it renders as
-              helmDefaults.createNamespace in the helmfile the plan carries, and
-              helm is what creates the namespace. Composing it here is what
-              makes the rendered helmfile on the Plan tab the one that runs.
+          {/* Sent twice: applyFlags.createNamespace with the install, and the
+              deprecated createNamespace composed into the plan, which renders
+              as helmDefaults.createNamespace in its helmfile. A swissd older
+              than applyFlags reads only the second.
 
-              Hidden on an upgrade: the live release is in that namespace
-              already. */}
+                Hidden on an upgrade: the live release is in that namespace already.
+              */}
           {!lockIdentity && (
             <Row
               label="Create namespace"
@@ -583,53 +815,116 @@ export function DeploySettings({
             }
           />
 
-          {/* Off is the answer almost always: the catalog pins the tag and the
-              site rewrites the repository to its mirror, and between them the
-              image is already decided. The switch is the escape hatch for the
-              one deploy that has to pull something else -- a release-candidate
-              engine build, or the original registry when the mirror is behind.
-
-              Off empties the field, so turning it off puts the inherited answer
-              back rather than leaving a stale override behind. */}
-          {image && (
+          {gpuResources && (
             <Row
-              label="Image"
-              note="repository:tag — off inherits the catalog's tag and the site's mirror"
-              toggle={
-                <Switch
-                  checked={!!form.image.trim()}
-                  onChange={(v) => onChange({ image: v ? image.site : "" })}
-                  label="override"
-                />
-              }
+              label="GPU resource"
+              note={gpuResources.length > 1 ? "the extended resource pods request; auto takes the one the products' nodes report" : "the only one the site lists for this vendor"}
             >
-              {form.image.trim() ? (
-                <Suggest
-                  value={form.image}
-                  onChange={(v) => onChange({ image: v })}
-                  suggestion={image.catalog}
-                  placeholder={image.site}
-                />
+              {gpuResources.length > 1 ? (
+                <select
+                  className="h-9 w-full rounded-md border bg-background px-3 font-mono text-xs"
+                  value={form.gpuResource}
+                  onChange={(e) => onChange({ gpuResource: e.target.value })}
+                  aria-label="GPU resource"
+                >
+                  <option value="">auto · default {gpuResources[0]}</option>
+                  {[...new Set([...gpuResources, form.gpuResource].filter(Boolean))].map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+              ) : gpuResources.length === 1 ? (
+                <span className="font-mono text-xs text-muted-foreground">{gpuResources[0]}</span>
               ) : (
-                <span className="min-w-0 truncate font-mono text-xs text-muted-foreground" title={image.site}>
-                  {image.site}
-                </span>
+                <span className="text-xs text-warning">the site profile lists no GPU resource for this vendor</span>
               )}
             </Row>
           )}
-          <Row label="GPU product" note="restricts scheduling to these products; any one will do">
-            <Products
-              selected={form.gpuProducts}
-              onChange={(v) => onChange({ gpuProducts: v })}
-              options={gpuOptions(supportedGPUs, clusterGPUs)}
+          {(!pd?.enabled || pd.colocate || form.gpuProducts.length > 0) && (
+            <Row
+              label="GPU product"
+              note={
+                pd?.enabled && !pd.colocate
+                  ? "legacy top-level pin — clear to use Prefill / Decode GPU affinity below"
+                  : "restricts scheduling to these products; any one will do"
+              }
+            >
+              <Products
+                selected={form.gpuProducts}
+                onChange={(v) => onChange({ gpuProducts: v })}
+                options={productChoices(supportedGPUs, clusterGPUs, form.gpuProducts)}
+                listed={supportedGPUs}
+              />
+            </Row>
+          )}
+          {capacity && (!pd?.enabled || pd.colocate) && (
+            <Row label="On this cluster" note="nodes with this resource and product, and what is free on them">
+              <CapacityLine {...capacity} />
+            </Row>
+          )}
+          {pd?.enabled && (
+            <PdRolesRows
+              pd={pd}
+              value={form.pd}
+              onChange={(next) => onChange({ pd: next })}
+              topGpuProducts={form.gpuProducts}
+              gpuResource={form.gpuResource}
+              gpuVendor={gpuVendor}
+              gpuSpecs={gpuSpecs}
+              nodes={nodes}
+              supportedGPUs={supportedGPUs}
+              clusterGPUs={clusterGPUs}
+              refreshing={!!capacity?.refreshing}
+              onRefresh={capacity?.onRefresh}
+            />
+          )}
+          <Row label="Resources" note="requested and limit resources from chart or site defaults (including hugepages); empty keeps default">
+            <ResourceList
+              base={resources}
+              resources={form.resources}
+              custom={form.customResources}
+              gpu={gpuRequestSummary({
+                base: resources,
+                formGpuResource: form.gpuResource,
+                gpuResources,
+                perPodGpus: capacity?.perPod,
+              })}
+              onChange={onChange}
             />
           </Row>
+          {presets && Object.keys(presets).length > 0 && (
+            <Row label="Preset" note="site profile values merged into this deploy's: a list keeps both sides' items, a value set here wins">
+              <div className="w-full min-w-0 space-y-1.5 py-1">
+                <select
+                  className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+                  value={form.preset}
+                  onChange={(e) => onChange({ preset: e.target.value })}
+                  aria-label="Preset"
+                >
+                  <option value="">none</option>
+                  {Object.keys(presets).sort().map((n) => (
+                    <option key={n} value={n}>
+                      {n}
+                    </option>
+                  ))}
+                </select>
+                {picked?.description && <p className="text-xs text-muted-foreground">{picked.description}</p>}
+                {picked && <pre className="max-h-56 overflow-auto rounded-md border bg-muted/30 p-2 font-mono text-[11px] leading-snug">{toYaml(picked.values ?? {})}</pre>}
+              </div>
+            </Row>
+          )}
           <Row label="Tolerations" note="lets this deploy land on tainted GPU nodes">
             <Tolerations
               rows={form.tolerations}
               onChange={(v) => onChange({ tolerations: v })}
             />
           </Row>
+          {form.affinity.length > 0 && (
+            <Row label="Affinity" note="exactly as this release's form values set it; edit or remove each rule">
+              <AffinityRules rules={form.affinity} onChange={(affinity) => onChange({ affinity })} />
+            </Row>
+          )}
           <Row label="Priority class">
             <Suggest
               value={form.priorityClassName}
@@ -646,6 +941,25 @@ export function DeploySettings({
               placeholder={cluster?.schedulerName ?? "the chart's default"}
             />
           </Row>
+          {cache && (
+            <Row
+              label="Compile cache"
+              note="keeps compiled kernels on the node, so a restarted pod skips the 20–40 minute recompile; empty fields keep the site's, else the chart's. Off writes nothing, so a site that turns it on still applies: set cache.enabled: false in the plan editor to force it off"
+              caption={unsupportedCaption(cache)}
+              muted={!!cache.unsupported}
+              toggle={
+                <Switch
+                  checked={!cache.unsupported && form.cache}
+                  onChange={toggle("cache")}
+                  label="compile cache"
+                  disabled={!!cache.unsupported}
+                />
+              }
+            >
+              {!cache.unsupported && form.cache && <CacheFields form={form} onChange={onChange} defaults={cache.defaults} />}
+            </Row>
+          )}
+          <ImageRows form={form} onChange={onChange} image={image} imageMirror={imageMirror} slots={slots} error={slotsError} />
 
         </div>
 
@@ -683,11 +997,14 @@ function Row({
   note,
   hint,
   caption,
+  aside,
   toggle,
   children,
   muted,
 }: {
   label: string;
+  // Muted text after the label's hint icon, e.g. an input's example.
+  aside?: string;
   note?: string;
   // Longer hover text when note stays short (or when note is absent).
   hint?: string;
@@ -714,6 +1031,7 @@ function Row({
             {label}
           </span>
         </HoverHint>
+        {aside && <span className="ml-1.5 break-all text-xs text-muted-foreground">{aside}</span>}
         {caption ? (
           <p className="mt-0.5 text-[11px] leading-snug text-muted-foreground">{caption}</p>
         ) : null}
@@ -726,24 +1044,159 @@ function Row({
   );
 }
 
-// The products worth offering are those the variant declares and a node in
-// this cluster reports. Either list alone is a guess: the catalog does not know
-// what is racked here, and the cluster does not know what the model supports.
+const IMAGE_SOURCE_LABELS = { aria: "image source", site: "site mirror", catalog: "catalog original", default: "default", custom: "custom", inherited: "inherited" };
+
+// One row per chart image inside Advanced. Empty keeps the image shown as the placeholder;
+// a typed ref is the form layer. Every slot offers site mirror vs default when mirrored.
+function ImageRows({
+  form,
+  onChange,
+  image,
+  imageMirror,
+  slots,
+  error,
+}: {
+  form: Form;
+  onChange: (patch: Partial<Form>) => void;
+  image?: { catalog: string; site: string };
+  imageMirror?: string;
+  slots?: ImageSlot[];
+  error?: Error | null;
+}) {
+  const rows = imageRows(slots, image, form.images);
+  return (
+    <>
+      {rows.map((slot, i) => {
+        const value = imageText(form.images[slot.path]);
+        const set = (raw: string) => onChange({ images: imagePatch(form.images, slot.path, slot.kind, raw) });
+        const choices = slotImageChoices(slot, image, imageMirror);
+        return (
+          <Row
+            key={slot.path}
+            label={slot.path}
+            note={i === 0 ? "Each row is a values path. Empty keeps the image in the placeholder; a value is written on the form layer." : undefined}
+          >
+            <div className="w-full min-w-0 space-y-1.5 py-1">
+              <Input
+                value={value}
+                onChange={(e) => set(e.target.value)}
+                placeholder={slot.value || "repository:tag"}
+                aria-label={slot.path}
+                className="font-mono text-xs"
+              />
+              {choices.length > 0 && <ImageSource choices={choices} value={value} onPick={set} />}
+              {i === 0 && error && <p className="text-xs text-warning">{error.message}</p>}
+            </div>
+          </Row>
+        );
+      })}
+    </>
+  );
+}
+
+export function ImageSource({
+  choices,
+  value,
+  onPick,
+  labels = IMAGE_SOURCE_LABELS,
+}: {
+  choices: SlotImageChoice[];
+  value: string;
+  onPick: (ref: string) => void;
+  labels?: { aria: string; site: string; catalog: string; default: string; custom: string; inherited: string };
+}) {
+  if (!choices.length) return null;
+  const selected = choices.find((c) => c.ref === value.trim())?.ref ?? "";
+  const labelOf = (k: SlotImageChoice["key"]) =>
+    k === "site" ? labels.site : k === "catalog" ? labels.catalog : labels.default;
+  return (
+    <SourceSelect
+      ariaLabel={labels.aria}
+      value={selected}
+      onChange={onPick}
+      options={choices.map((c) => ({ value: c.ref, label: labelOf(c.key) }))}
+      emptyLabel={value.trim() ? labels.custom : labels.inherited}
+    />
+  );
+}
+
+function unsupportedCaption(c: CacheCard): string | undefined {
+  const u = c.unsupported;
+  if (!u?.chart) return undefined;
+  const why = u.since ? `not supported by the ${u.chart} chart before ${u.since}` : `not supported by the ${u.chart} chart`;
+  return c.siteOn ? `${why}: the site turns it on, so the plan still carries the site's cache values, which this chart's schema refuses. Turn on Skip values schema beside the dry run to deploy` : why;
+}
+
+function CacheFields({ form, onChange, defaults }: { form: Form; onChange: (patch: Partial<Form>) => void; defaults: CacheDefaults }) {
+  const digits = (k: "cacheHistoryLimit" | "cacheMaxSlots") => (e: React.ChangeEvent<HTMLInputElement>) =>
+    onChange({ [k]: e.target.value.replace(/\D/g, "") });
+  const field = (label: string, control: React.ReactNode, error?: string) => (
+    <label className="min-w-0 space-y-1">
+      <span className="text-xs text-muted-foreground">{label}</span>
+      {control}
+      {error && <span className="block text-xs text-destructive">{error}</span>}
+    </label>
+  );
+  return (
+    <div className="my-1 grid w-full gap-3 rounded-md border bg-muted/30 p-3 sm:grid-cols-2">
+      {field(
+        "Host path",
+        <Input value={form.cacheHostPath} onChange={(e) => onChange({ cacheHostPath: e.target.value })} placeholder={defaults.hostPath} className="font-mono text-xs" />,
+      )}
+      {field(
+        "Subdirectory",
+        <Input value={form.cacheHostPathSuffix} onChange={(e) => onChange({ cacheHostPathSuffix: e.target.value })} placeholder="the model name" className="font-mono text-xs" />,
+      )}
+      {field(
+        "Templates kept",
+        <Input value={form.cacheHistoryLimit} onChange={digits("cacheHistoryLimit")} inputMode="numeric" placeholder={String(defaults.historyLimit)} />,
+        cacheFieldError("historyLimit", form.cacheHistoryLimit) ? "at least 1" : undefined,
+      )}
+      {field(
+        "Pods per node",
+        <Input value={form.cacheMaxSlots} onChange={digits("cacheMaxSlots")} inputMode="numeric" placeholder={String(defaults.maxSlotsPerNode)} />,
+        cacheFieldError("maxSlotsPerNode", form.cacheMaxSlots) ? "1 to 64" : undefined,
+      )}
+    </div>
+  );
+}
+
+const TOLERATION_FIELDS = ["key", "operator", "value", "effect"];
+
+// What a toleration's row shows. An operator left out is Equal, as Kubernetes reads it.
+function tolerationRow(r: Record<string, unknown>): Toleration {
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  return { key: str(r.key), operator: r.operator === "Exists" ? "Exists" : "Equal", value: str(r.value), effect: str(r.effect), raw: r };
+}
+
+// The keys of a deployed toleration no row field shows, as "k: v".
+export function tolerationExtras(t: Toleration): string[] {
+  return Object.entries(t.raw ?? {})
+    .filter(([k]) => !TOLERATION_FIELDS.includes(k))
+    .map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`);
+}
+
 function tolerationsOf(o: Record<string, unknown>): Toleration[] {
   if (!Array.isArray(o.tolerations)) return [];
-  return o.tolerations.flatMap((t): Toleration[] => {
-    if (!t || typeof t !== "object") return [];
-    const r = t as Record<string, unknown>;
-    if (typeof r.key !== "string" || !r.key) return [];
-    return [
-      {
-        key: r.key,
-        operator: r.operator === "Equal" ? "Equal" : "Exists",
-        value: typeof r.value === "string" ? r.value : "",
-        effect: typeof r.effect === "string" ? r.effect : "",
-      },
-    ];
-  });
+  return o.tolerations.flatMap((t): Toleration[] => (t && typeof t === "object" && !Array.isArray(t) ? [tolerationRow(t as Record<string, unknown>)] : []));
+}
+
+// A row with no key is a half-typed one, unless it is a deployed toleration
+// that has none: that one tolerates every taint.
+function tolerationValue(t: Toleration): Record<string, unknown> | undefined {
+  const raw = t.raw;
+  if (raw) {
+    const was = tolerationRow(raw);
+    if (TOLERATION_FIELDS.every((k) => was[k as keyof Toleration] === t[k as keyof Toleration])) return raw;
+  }
+  const key = t.key.trim();
+  if (!key && !(raw && !raw.key)) return undefined;
+  const out: Record<string, unknown> = Object.fromEntries(Object.entries(raw ?? {}).filter(([k]) => !TOLERATION_FIELDS.includes(k)));
+  if (key) out.key = key;
+  out.operator = t.operator;
+  if (t.operator === "Equal" && t.value.trim()) out.value = t.value.trim();
+  if (t.effect) out.effect = t.effect;
+  return out;
 }
 
 // The products sit in a required nodeAffinity term under a vendor-specific
@@ -765,7 +1218,7 @@ function gpuProductsOf(o: Record<string, unknown>): string[] {
       const vals = dig(e, "values");
       if (
         typeof key === "string" &&
-        /\.product$|device-id$|ascend910$/i.test(key) &&
+        PRODUCT_KEY.test(key) &&
         Array.isArray(vals)
       ) {
         return vals.filter((v): v is string => typeof v === "string");
@@ -773,13 +1226,6 @@ function gpuProductsOf(o: Record<string, unknown>): string[] {
     }
   }
   return [];
-}
-
-function gpuOptions(supported?: string[], present?: string[]): string[] {
-  const has = new Set(present?.filter(Boolean) ?? []);
-  if (!supported?.length) return [...has].sort();
-  const both = supported.filter((p) => has.has(p));
-  return (both.length ? both : supported).slice().sort();
 }
 
 // Tab fills an empty field with the default it is showing, the way a shell
@@ -812,32 +1258,77 @@ function TabHint() {
   );
 }
 
+const FROM: Record<InputChoice["from"], string> = { site: "Site profile", variant: "Variant default" };
+
+// choices list under the field when the empty field is clicked; typing closes the list.
 function Suggest({
   value,
   onChange,
   suggestion,
   placeholder,
   disabled,
+  invalid,
+  choices,
+  className,
+  "aria-label": ariaLabel,
 }: {
   value: string;
   onChange: (v: string) => void;
   suggestion?: string;
   placeholder?: string;
   disabled?: boolean;
+  invalid?: boolean;
+  choices?: { value: string; label: string }[];
+  className?: string;
+  "aria-label"?: string;
 }) {
   const s = useSuggestion(value, suggestion, disabled);
+  const [listed, setListed] = useState(false);
   return (
     <div className="relative min-w-0 flex-1">
       <Input
+        autoComplete="off"
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        onKeyDown={(e) => accept(e, s.offer, onChange)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") setListed(false);
+          accept(e, s.offer, onChange);
+        }}
         disabled={disabled}
         placeholder={placeholder}
-        className={cn(s.hint && "pr-11")}
-        {...s.focus}
+        aria-label={ariaLabel}
+        aria-invalid={invalid || undefined}
+        className={cn(s.hint && "pr-11", invalid && "border-destructive", className)}
+        onFocus={s.focus.onFocus}
+        onBlur={() => {
+          s.focus.onBlur();
+          setListed(false);
+        }}
+        onClick={() => setListed(!!choices?.length && !value)}
       />
       {s.hint && <TabHint />}
+      {listed && !value && choices && (
+        <div role="listbox" className="absolute top-full right-0 left-0 z-50 mt-1 rounded-md border bg-popover p-1 text-popover-foreground shadow-md">
+          {choices.map((c) => (
+            // mousedown, not click: the field keeps focus, and its blur does not close the list first.
+            <button
+              key={c.label}
+              type="button"
+              role="option"
+              aria-selected={false}
+              className="flex w-full items-center gap-3 rounded-sm px-2 py-1.5 text-left hover:bg-accent hover:text-accent-foreground"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                onChange(c.value);
+                setListed(false);
+              }}
+            >
+              <span className="min-w-0 flex-1 font-mono text-xs break-all">{c.value}</span>
+              <span className="shrink-0 text-xs text-muted-foreground">{c.label}</span>
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -925,7 +1416,7 @@ function Tolerations({
             className="w-44"
             value={r.key}
             onChange={(e) => patch(i, { key: e.target.value })}
-            placeholder="taint key"
+            placeholder={r.raw && !r.raw.key ? "every taint" : "taint key"}
             aria-label="taint key"
           />
           <Select
@@ -950,6 +1441,11 @@ function Tolerations({
             label="effect"
             emptyLabel="any effect"
           />
+          {tolerationExtras(r).map((x) => (
+            <span key={x} className="font-mono text-xs text-muted-foreground">
+              {x}
+            </span>
+          ))}
           <button
             type="button"
             onClick={() => onChange(rows.filter((_, j) => j !== i))}
@@ -967,6 +1463,186 @@ function Tolerations({
       >
         Add toleration
       </button>
+    </div>
+  );
+}
+
+function swissResourceProblem(problem: "gpuReserved" | "exists" | "duplicate"): string {
+  switch (problem) {
+    case "gpuReserved":
+      return "GPU resource count is controlled by the model and GPU resource selector above; remove it here";
+    case "exists":
+      return "already listed above";
+    case "duplicate":
+      return "duplicate resource key";
+  }
+}
+
+function ResourceList({
+  base,
+  resources,
+  custom,
+  gpu,
+  onChange,
+}: {
+  base?: HelmResources;
+  resources: ResourceEdits;
+  custom: CustomResourceRow[];
+  gpu?: ReturnType<typeof gpuRequestSummary>;
+  onChange: (patch: Partial<Pick<Form, "resources" | "customResources">>) => void;
+}) {
+  const {
+    defaultRows,
+    customRows,
+    setDefaultValue,
+    resetDefaultKey,
+    addCustomRow,
+    updateCustomRow,
+    removeCustomRow,
+  } = useResourceRows({
+    base,
+    resources,
+    custom,
+    gpuResource: gpu?.resource,
+    onResources: (next) => onChange({ resources: next }),
+    onCustom: (next) => onChange({ customResources: next }),
+  });
+
+  const hasRows = !!gpu || defaultRows.length > 0 || customRows.length > 0;
+  return (
+    <div className="w-full min-w-0 space-y-2 py-1">
+      {hasRows ? (
+        <div className="grid grid-cols-[minmax(8rem,1.2fr)_1fr_1fr_auto] items-center gap-x-2 gap-y-1.5 text-xs">
+          <span className="text-muted-foreground">Resource</span>
+          <span className="text-muted-foreground">Request</span>
+          <span className="text-muted-foreground">Limit</span>
+          <span />
+          {gpu && (
+            <>
+              <span className="truncate font-mono" title={gpu.resource}>{gpu.resource}</span>
+              <span className="truncate font-mono text-muted-foreground">{gpu.gpus || "—"}</span>
+              <span className="truncate font-mono">
+                {gpu.gpus || "—"}
+                {gpu.pdRoles?.length ? ` (${gpu.pdRoles.map((p) => `${p.role} ${p.gpus}`).join(", ")})` : ""}
+              </span>
+              <span className="text-[11px] text-muted-foreground">GPU</span>
+            </>
+          )}
+          {defaultRows.map((r) => (
+            <div key={`default:${r.key}`} className="contents">
+              <span className="truncate font-mono" title={r.key}>{r.key}</span>
+              <Suggest
+                value={r.request}
+                onChange={(v) => setDefaultValue(r.key, "requests", v)}
+                suggestion={r.defaultRequest || undefined}
+                placeholder={r.defaultRequest || "—"}
+                aria-label={`${r.key} request`}
+                className="font-mono text-xs"
+              />
+              <Suggest
+                value={r.limit}
+                onChange={(v) => setDefaultValue(r.key, "limits", v)}
+                suggestion={r.defaultLimit || undefined}
+                placeholder={r.defaultLimit || "—"}
+                aria-label={`${r.key} limit`}
+                className="font-mono text-xs"
+              />
+              {r.dirty ? (
+                <button
+                  type="button"
+                  onClick={() => resetDefaultKey(r.key)}
+                  aria-label={`reset ${r.key}`}
+                  title="Reset to default"
+                  className="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:text-foreground"
+                >
+                  <RotateCcw className="size-3.5" />
+                </button>
+              ) : (
+                <span className="size-8" />
+              )}
+              {r.keyProblem && (
+                <p className="col-span-4 text-xs text-warning">{swissResourceProblem(r.keyProblem)}</p>
+              )}
+            </div>
+          ))}
+          {customRows.map((r, i) => (
+            <div key={i} className="contents">
+              <Input
+                value={r.key}
+                onChange={(e) => updateCustomRow(i, { key: e.target.value })}
+                placeholder="cpu, memory, hugepages-2Mi..."
+                aria-invalid={r.error ? true : undefined}
+                aria-label="resource key"
+                className={cn("font-mono text-xs", r.error && "border-destructive")}
+              />
+              <Input
+                value={r.request}
+                onChange={(e) => updateCustomRow(i, { request: e.target.value })}
+                placeholder="Request"
+                aria-label={`${r.key.trim() || "resource"} request`}
+                className="font-mono text-xs"
+              />
+              <Input
+                value={r.limit}
+                onChange={(e) => updateCustomRow(i, { limit: e.target.value })}
+                placeholder="Limit"
+                aria-label={`${r.key.trim() || "resource"} limit`}
+                className="font-mono text-xs"
+              />
+              <button
+                type="button"
+                onClick={() => removeCustomRow(i)}
+                aria-label={`remove ${r.key.trim() || "resource"}`}
+                className="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:text-destructive"
+              >
+                <X className="size-3.5" />
+              </button>
+              {r.error && (
+                <p className="col-span-4 text-xs text-destructive">{swissResourceProblem(r.error)}</p>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <p className="text-xs text-muted-foreground">No container resource requests or limits defined in chart or site defaults.</p>
+      )}
+      <button
+        type="button"
+        onClick={addCustomRow}
+        className="text-sm text-muted-foreground underline hover:text-foreground"
+      >
+        Add resource
+      </button>
+    </div>
+  );
+}
+
+function AffinityRules({ rules, onChange }: { rules: AffinityRule[]; onChange: (v: AffinityRule[]) => void }) {
+  const patch = (i: number, r: AffinityRule) => onChange(rules.map((x, j) => (i === j ? r : x)));
+  return (
+    <div className="w-full min-w-0 space-y-2 py-1">
+      {rules.map((r, i) => (
+        <div key={i} className={cn("rounded-md border p-2", r.drop && "opacity-50")}>
+          <div className="flex items-center gap-2 text-xs">
+            <span className="min-w-0 truncate font-mono text-muted-foreground">
+              {r.scope} · {listLabel(r.list)}
+            </span>
+            <button type="button" onClick={() => patch(i, { ...r, drop: !r.drop })} className="ms-auto shrink-0 text-muted-foreground hover:text-destructive">
+              {r.drop ? "undo" : "remove"}
+            </button>
+          </div>
+          <textarea
+            value={r.text}
+            onChange={(e) => patch(i, editRule(r, e.target.value))}
+            disabled={r.drop}
+            spellCheck={false}
+            aria-label={`${r.scope} ${listLabel(r.list)} rule`}
+            rows={Math.max(2, r.text.split("\n").length)}
+            className={cn("mt-1 w-full rounded-md border bg-background px-2 py-1 font-mono text-[11px] leading-snug", r.drop && "line-through")}
+          />
+          {r.error && <p className="text-xs text-destructive">{r.error}</p>}
+        </div>
+      ))}
     </div>
   );
 }
@@ -1000,14 +1676,73 @@ function Select({
   );
 }
 
+// Products offers every card of the variant's vendor on this cluster, the ones
+// the catalog lists first and the rest after an "unverified" mark: the catalog
+// does not know what is racked here.
+export interface CapacityProps {
+  // Absent until the nodes are read.
+  value?: GPUCapacity;
+  perPod: number;
+  needNodes: number;
+  refreshing: boolean;
+  onRefresh?: () => void;
+}
+
+// Nodes and GPUs the picked resource and products can land on, total and free.
+// No node is a resource and product that do not meet: the pods would stay Pending.
+function CapacityLine({ value, perPod, needNodes, refreshing, onRefresh }: CapacityProps) {
+  const short = !!value?.free && value.free.nodes < needNodes;
+  const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+  return (
+    <div className="flex w-full items-center gap-2 text-xs">
+      <span className={cn("flex-1", value && (value.nodes === 0 || short) ? "text-warning" : "text-muted-foreground")}>
+        {!value ? (
+          "nodes not read"
+        ) : value.nodes === 0 ? (
+          "no node has this resource and product: the pods would stay Pending"
+        ) : (
+          <>
+            this resource and product: {plural(value.nodes, "node")} / {value.gpus} GPUs
+            {" · "}
+            {value.free ? (
+              <span
+                className="cursor-help underline decoration-dotted underline-offset-2"
+                title={`Available: GPUs free on schedulable nodes, and the nodes among them with at least ${perPod} free, a pod's worth`}
+              >
+                available {plural(value.free.nodes, "node")} / {value.free.gpus} GPUs
+              </span>
+            ) : (
+              "free GPUs unknown: the cluster-wide pod list is not readable"
+            )}
+            {short && ` · needs ${plural(needNodes, "available node")}`}
+          </>
+        )}
+      </span>
+      {onRefresh && (
+        <button
+          type="button"
+          aria-label="refresh nodes"
+          disabled={refreshing}
+          onClick={onRefresh}
+          className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+        >
+          <RefreshCw className={cn("size-3.5", refreshing && "animate-spin")} />
+        </button>
+      )}
+    </div>
+  );
+}
+
 function Products({
   selected,
   onChange,
   options,
+  listed,
 }: {
   selected: string[];
   onChange: (v: string[]) => void;
   options: string[];
+  listed?: string[];
 }) {
   if (options.length === 0) {
     return (
@@ -1016,34 +1751,227 @@ function Products({
       </span>
     );
   }
+  const unverified = (o: string) => unlistedProducts(listed, [o]).length > 0;
+  const supported = options.filter((o) => !unverified(o));
+  const others = options.filter(unverified);
+  const forced = unlistedProducts(listed, selected);
+  const chip = (o: string) => {
+    const active = selected.includes(o);
+    const off = unverified(o);
+    return (
+      <button
+        key={o}
+        type="button"
+        aria-pressed={active}
+        title={off ? "unverified with this variant" : undefined}
+        onClick={() => onChange(active ? selected.filter((p) => p !== o) : [...selected, o])}
+        className={cn(
+          "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition-colors",
+          !active && "bg-background text-muted-foreground hover:border-foreground/30 hover:text-foreground",
+          active && !off && "border-success/40 bg-success/15 font-medium text-success",
+          active && off && "border-warning/50 bg-warning/15 font-medium text-warning",
+        )}
+      >
+        {active && off && <TriangleAlert className="size-3" />}
+        {o}
+      </button>
+    );
+  };
   return (
-    <div className="flex w-full flex-wrap gap-1.5">
-      {options.map((o) => {
-        const active = selected.includes(o);
-        return (
-          <button
-            key={o}
-            type="button"
-            aria-pressed={active}
-            onClick={() =>
-              onChange(active ? selected.filter((p) => p !== o) : [...selected, o])
-            }
-            className={
-              active
-                ? "rounded-full border border-success/40 bg-success/15 px-2.5 py-1 text-xs font-medium text-success"
-                : "rounded-full border bg-background px-2.5 py-1 text-xs text-muted-foreground hover:border-foreground/30 hover:text-foreground"
-            }
-          >
-            {o}
-          </button>
-        );
-      })}
-      {selected.length === 0 && (
-        <span className="self-center text-xs text-muted-foreground">
-          none selected — any product the variant supports
-        </span>
+    <div className="w-full space-y-1.5">
+      {/* Two units, so a wrap moves the label with its chips. */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        {supported.length > 0 && (
+          <span className="inline-flex flex-wrap items-center gap-1.5">{supported.map(chip)}</span>
+        )}
+        {others.length > 0 && (
+          <span className="inline-flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-muted-foreground">unverified</span>
+            {others.map(chip)}
+          </span>
+        )}
+      </div>
+      {forced.length > 0 ? (
+        <p className="flex items-center gap-1.5 text-xs text-warning">
+          <TriangleAlert className="size-3.5 shrink-0" />
+          {forced.join(", ")} unverified with this variant, deployed as forced
+        </p>
+      ) : (
+        selected.length === 0 && <p className="text-xs text-muted-foreground">none selected: any supported product</p>
       )}
     </div>
+  );
+}
+
+const PD_ROLE_LABELS: Record<PdRole, string> = {
+  prefill: "Prefill",
+  decode: "Decode",
+};
+
+function pdRoleCaption(info?: PdRoleInfo): string | undefined {
+  if (!info) return undefined;
+  const parts: string[] = [];
+  if (info.gpus > 0) parts.push(`${info.gpus} GPU${info.gpus === 1 ? "" : "s"}/pod`);
+  parts.push(`${info.replicas} replica${info.replicas === 1 ? "" : "s"}`);
+  if (info.size > 1) parts.push(`${info.size} nodes/replica`);
+  return parts.join(" · ");
+}
+
+function PdRolesRows({
+  pd,
+  value,
+  onChange,
+  topGpuProducts,
+  gpuResource,
+  gpuVendor,
+  gpuSpecs,
+  nodes,
+  supportedGPUs,
+  clusterGPUs,
+  refreshing,
+  onRefresh,
+}: {
+  pd: PdInfo;
+  value: PdOverrides;
+  onChange: (next: PdOverrides) => void;
+  topGpuProducts: string[];
+  gpuResource: string;
+  gpuVendor?: string;
+  gpuSpecs?: GPUSpec[];
+  nodes?: Node[];
+  supportedGPUs?: string[];
+  clusterGPUs?: string[];
+  refreshing: boolean;
+  onRefresh?: () => void;
+}) {
+  if (pd.colocate) {
+    const badges = PD_ROLES.map((role) => {
+      const info = pd[role];
+      return info ? `${PD_ROLE_LABELS[role]}: ${info.gpus} GPU${info.gpus === 1 ? "" : "s"}` : null;
+    }).filter(Boolean);
+    return (
+      <Row
+        label="Prefill & Decode"
+        caption="colocated in one shared Pod"
+        hint="In colocate mode prefill and decode share one Pod, so node affinity and scheduler come from the top-level settings below."
+      >
+        <div className="w-full space-y-1 text-xs text-muted-foreground">
+          {badges.length > 0 && <p className="font-mono text-foreground">{badges.join(" · ")}</p>}
+          <p>Shared Pod mode: scheduling uses the top-level GPU affinity and scheduler below.</p>
+        </div>
+      </Row>
+    );
+  }
+
+  const labelSpec = gpuSpecForRole(gpuSpecs, gpuResource, gpuVendor);
+  const missingLabelKey = gpuSpecs !== undefined && !labelSpec?.labelKey;
+  const clusterPool = nodes ? pickableProducts(nodes, gpuVendor, gpuSpecs, gpuResource) : clusterGPUs;
+
+  const patchRole = (role: PdRole, patch: Partial<PdOverrides[PdRole]>) =>
+    onChange({ ...value, [role]: { ...value[role], ...patch } });
+
+  return (
+    <>
+      {PD_ROLES.map((role) => {
+        const info = pd[role];
+        const edit = value[role];
+        const selected = canonicalizeProducts(edit.gpuProducts, gpuSpecs);
+        const options = productChoices(supportedGPUs, clusterPool, selected);
+        const unverified = (o: string) => unlistedProducts(supportedGPUs, [o]).length > 0;
+        const supported = options.filter((o) => !unverified(o));
+        const others = options.filter(unverified);
+        const forced = unlistedProducts(supportedGPUs, selected);
+        const roleCap = pdRoleCapacity(info, edit, {
+          nodes,
+          gpuSpecs,
+          gpuVendor,
+          gpuResource,
+          topGpuProducts,
+          supportedGpus: supportedGPUs,
+        });
+
+        const chip = (o: string) => {
+          const active = selected.includes(o);
+          const off = unverified(o);
+          const lockedOut = missingLabelKey && !active;
+          return (
+            <button
+              key={o}
+              type="button"
+              disabled={lockedOut}
+              aria-pressed={active}
+              title={off ? "unverified with this variant" : undefined}
+              onClick={() => patchRole(role, { gpuProducts: active ? selected.filter((p) => p !== o) : [...selected, o] })}
+              className={cn(
+                "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                !active && "bg-background text-muted-foreground hover:border-foreground/30 hover:text-foreground",
+                active && !off && "border-success/40 bg-success/15 font-medium text-success",
+                active && off && "border-warning/50 bg-warning/15 font-medium text-warning",
+              )}
+            >
+              {active && off && <TriangleAlert className="size-3" />}
+              {o}
+            </button>
+          );
+        };
+
+        return (
+          <Row
+            key={role}
+            label={`${PD_ROLE_LABELS[role]} GPU product`}
+            caption={`pd.${role}.affinityReplace${pdRoleCaption(info) ? ` · ${pdRoleCaption(info)}` : ""}`}
+            hint={`Pins ${role} pods to specific GPU products via pd.${role}.affinityReplace. Leave empty to use the variant or top-level default. GPU resource, Resources, Tolerations, Priority class and Scheduler stay shared below.`}
+          >
+            <div className="w-full min-w-0 space-y-2 py-0.5">
+              {missingLabelKey && (
+                <p className="flex items-center gap-1.5 text-xs text-warning">
+                  <TriangleAlert className="size-3.5 shrink-0" />
+                  no labelKey in site GPU profile for this resource — configure in Plan editor
+                </p>
+              )}
+              {options.length === 0 ? (
+                <p className="text-xs text-muted-foreground">no GPU product reported by this cluster</p>
+              ) : (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                  {supported.length > 0 && (
+                    <span className="inline-flex flex-wrap items-center gap-1.5">{supported.map(chip)}</span>
+                  )}
+                  {others.length > 0 && (
+                    <span className="inline-flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-muted-foreground">unverified</span>
+                      {others.map(chip)}
+                    </span>
+                  )}
+                </div>
+              )}
+              {forced.length > 0 ? (
+                <p className="flex items-center gap-1.5 text-xs text-warning">
+                  <TriangleAlert className="size-3.5 shrink-0" />
+                  {forced.join(", ")} unverified with this variant
+                </p>
+              ) : selected.length === 0 && (
+                <p className="text-xs text-muted-foreground">
+                  {info?.hasAffinityReplace
+                    ? info.gpuProducts.length > 0
+                      ? `chart/site default: ${info.gpuProducts.join(", ")}`
+                      : "chart/site defines affinityReplace"
+                    : "none selected: any supported product"}
+                </p>
+              )}
+              {roleCap && (
+                <CapacityLine
+                  value={roleCap.value}
+                  perPod={roleCap.perPod}
+                  needNodes={roleCap.needNodes}
+                  refreshing={refreshing}
+                  onRefresh={onRefresh}
+                />
+              )}
+            </div>
+          </Row>
+        );
+      })}
+    </>
   );
 }
 
@@ -1295,22 +2223,7 @@ export function imageOf(
   };
 }
 
-// splitImage turns what was typed into the two values the chart takes. The last
-// colon separates the tag only when it comes after the last slash:
-// registry.example.com:5000/sglang is a registry port, not a tag.
-//
-// Only repository and tag. A digest pin is not expressible here on purpose --
-// it would need a third field and the plan editor already takes one.
-export function splitImage(ref: string): { repository: string; tag?: string } {
-  const s = ref.trim();
-  const colon = s.lastIndexOf(":");
-  if (colon === -1 || colon < s.lastIndexOf("/")) return { repository: s };
-  return { repository: s.slice(0, colon), tag: s.slice(colon + 1) };
-}
-
-function joinImage(repository: string, tag: string): string {
-  return repository && tag ? `${repository}:${tag}` : repository;
-}
+export { splitImage } from "@swiss/lib/imageSlots";
 
 // Naming a route turns routing on, so the toggle and the request cannot
 // disagree about what this deploy is asking for.
@@ -1327,6 +2240,29 @@ export function planRequest(
     fromRelease?: string;
     catalog?: string;
     chartVersion?: string;
+    // Accept gpuProducts the variant does not list; swissd still requires each
+    // on this cluster under the variant's vendor.
+    forceGpuProducts?: boolean;
+    // The chart has no cache section (CHART_FEATURES): the switch is forced off.
+    cacheUnsupported?: boolean;
+    // To send the form's answers typed. Absent until the variant has loaded;
+    // an empty list is a variant that declares none.
+    inputs?: CatalogInput[];
+    // The release plan's swiss.modelsphere.dev/inputs value. Absent on a release
+    // deployed before answers were recorded.
+    inputsAnnotation?: string;
+    // Site profile answers. A list key writes one; a field key leaves it to swissd.
+    siteInputs?: SiteInput[];
+    hf?: string;
+    // The values of the preset f picks.
+    preset?: Record<string, unknown>;
+    // The release's form layer, on an upgrade: read for the release's input
+    // answers and a PD role's GPU label key; nothing in it is carried over.
+    formLayer?: Record<string, unknown>;
+    values?: Record<string, unknown>;
+    siteEnv?: Record<string, unknown>;
+    gpuSpecs?: GPUSpec[];
+    gpuVendor?: string;
   },
 ): PlanRequest {
   const overrides: Record<string, unknown> = {};
@@ -1399,26 +2335,50 @@ export function planRequest(
 
   overrides.modelRoute = modelRoute;
 
-  // A row with no key tolerates nothing; it is a half-typed row, not a value.
-  const tolerations = f.tolerations
-    .filter((t) => t.key.trim())
-    .map((t) => {
-      const out: Record<string, unknown> = { key: t.key.trim(), operator: t.operator };
-      if (t.operator === "Equal" && t.value.trim()) out.value = t.value.trim();
-      if (t.effect) out.effect = t.effect;
-      return out;
-    });
+  // Only on, and only for a chart that has the section. Off writes nothing,
+  // as a site with the cache off does; forcing it off over a site that turns
+  // it on is cache.enabled: false in the plan editor.
+  if (f.cache && !opts.cacheUnsupported) {
+    const cache: Record<string, unknown> = { enabled: true };
+    if (f.cacheHostPath.trim()) cache.hostPath = f.cacheHostPath.trim();
+    if (f.cacheHostPathSuffix.trim()) cache.hostPathSuffix = f.cacheHostPathSuffix.trim();
+    if (num(f.cacheHistoryLimit) !== undefined) cache.historyLimit = num(f.cacheHistoryLimit);
+    if (num(f.cacheMaxSlots) !== undefined) cache.maxSlotsPerNode = num(f.cacheMaxSlots);
+    overrides.cache = cache;
+  }
+
+  const tolerations = f.tolerations.flatMap((t) => tolerationValue(t) ?? []);
   if (tolerations.length) overrides.tolerations = tolerations;
 
-  // Only the repository: the tag and digest are the catalog's, and a form that
-  // wrote the whole image section would drop them.
-  // The tag lands in the form layer, which merges after the catalog's -- so it
-  // wins, and the plan reports it as shadowed rather than the two disagreeing
-  // quietly.
-  if (f.image.trim()) overrides.image = splitImage(f.image);
-
+  // A typed ref is this deploy's form layer. An empty row is not an override;
+  // on an upgrade it is a clear, so the release's copy of that path is dropped
+  // before the overlay, the same way an emptied toleration list replaces the old one.
+  applyImageEdits(overrides, f.images);
+  const resourceEdits = deriveResourceEdits(f.resources, f.customResources);
+  applyResourceEdits(overrides, resourceEdits);
   if (f.priorityClassName.trim()) overrides.priorityClassName = f.priorityClassName.trim();
   if (f.schedulerName.trim()) overrides.schedulerName = f.schedulerName.trim();
+
+  const written = setInputOverrides(overrides, opts.inputs, f.inputs, {
+    values: opts.values,
+    site: filledSiteAnswers(opts.inputs, opts.siteInputs, opts.hf ?? "", opts.model),
+  });
+  const siteEnv = envBase(opts.siteEnv);
+  const preset = Object.keys(siteEnv).length ? (opts.preset ? withPreset(opts.preset, siteEnv) : siteEnv) : opts.preset;
+  // The release's form layer only reads the form back (formFromPlan); the new
+  // layer is the form alone, and swissd takes it as is.
+  const layer = withEnv(opts.values, withPreset(overrides, preset));
+  setAffinity(layer, f.affinity, f.gpuProducts.length > 0);
+  applyPdOverrides(layer, f.pd, {
+    gpuSpecs: opts.gpuSpecs,
+    gpuResource: f.gpuResource,
+    gpuVendor: opts.gpuVendor,
+    formLayer: opts.formLayer,
+  });
+  // A variant with inputs always sends the annotation, `[]` when nothing was
+  // typed or carried, so the next upgrade does not read site or default
+  // writes back from the form layer as release answers.
+  const annotations = inputAnnotations(written, { replace: !!opts.inputs && (opts.inputs.length > 0 || parseInputRecords(opts.inputsAnnotation).present) });
 
   return {
     catalog: opts.catalog || undefined,
@@ -1428,21 +2388,38 @@ export function planRequest(
     version: opts.version || undefined,
     editsYAML: f.edits.trim() || undefined,
     gpuProducts: f.gpuProducts.length ? f.gpuProducts : undefined,
+    forceGpuProducts: f.gpuProducts.length > 0 && opts.forceGpuProducts ? true : undefined,
+    gpuResource: f.gpuResource || undefined,
     variant: opts.variant || undefined,
     release: f.serviceId.trim() || undefined,
     namespace: f.namespace.trim() || undefined,
+    // For a swissd older than applyFlags.
     createNamespace: f.createNamespace || undefined,
     serviceId: f.serviceId.trim() || undefined,
     localPath: f.localPath.trim() || undefined,
-    overrides,
+    overrides: layer,
+    ...(annotations && { additionalAnnotations: annotations }),
   };
+}
+
+// applyFlags is what the diff and the apply of a plan composed from f send.
+// forceConflicts is not the form's: the apply dialog adds it, after the diff.
+export function applyFlags(f: Form): ApplyFlags | undefined {
+  const flags: ApplyFlags = {};
+  if (f.skipSchemaValidation) flags.skipSchemaValidation = true;
+  if (f.createNamespace) flags.createNamespace = true;
+  return Object.keys(flags).length ? flags : undefined;
 }
 
 // formFromPlan seeds the upgrade form from what a release was deployed with.
 // The plan stores the composed overrides tree, not the form fields, so this is
 // the inverse of planRequest -- and the pair is why an upgrade can show the
 // settings rather than only promise it carried them forward.
-export function formFromPlan(plan: Plan): Form {
+export function formFromPlan(
+  plan: Plan,
+  gpuSpecs?: GPUSpec[],
+  variant?: Pick<Variant, "inputs" | "values">,
+): Form {
   // The form's own document, not the composed result: an upgrade seeds from
   // what the operator set, so recomposing against a newer catalog keeps it.
   const o = (plan.layers?.form ?? {}) as Record<string, unknown>;
@@ -1463,22 +2440,31 @@ export function formFromPlan(plan: Plan): Form {
     return typeof v === "boolean" ? v : fallback;
   };
   const nv = nginxValuesMap(at("modelRoute.nginx.values"));
+  // Every image the form layer set, so an upgrade shows it and a clear drops it.
 
   return {
     ...EMPTY,
     namespace: plan.release.namespace,
     serviceId: str("serviceId"),
     localPath: str("model.localPath"),
+    inputs: variant
+      ? releaseInputState(variant.inputs ?? [], variant.values, o, plan.additionalAnnotations?.[INPUTS_ANNOTATION]).answers
+      : {},
     scaler: bool("scaler.enabled"),
     scalerMin: str("scaler.minReplicas"),
     scalerMax: str("scaler.maxReplicas"),
     // The product sits under the vendor's own label key, so find it by suffix
     // rather than guessing which vendor this variant was built for.
     gpuProducts: gpuProductsOf(o),
+    // The resource the release runs on, so an upgrade stays on it.
+    gpuResource: String(((plan.layers?.derived?.model ?? {}) as Record<string, unknown>).gpuResource ?? ""),
+    ...seedFormResources(plan.layers),
+    pd: pdFromLayer(o, gpuSpecs),
     tolerations: tolerationsOf(o),
+    affinity: affinityRulesForForm(o, gpuSpecs),
     replicaCount: str("replicaCount"),
     route: str("modelRoute.nginx.route"),
-    image: joinImage(str("image.repository"), str("image.tag")),
+    images: imageEditsFromLayer(o),
     cart: bool("cart.enabled", true),
     modelRoute: bool("modelRoute.enabled"),
     slo: bool("sloRequirement.enabled", true),
@@ -1500,45 +2486,28 @@ export function formFromPlan(plan: Plan): Form {
     monitor: bool("modelRoute.monitor.enabled", true),
     monitorModel: str("modelRoute.monitor.model"),
     monitorGpuType: str("modelRoute.monitor.gpuType"),
+    // What the release ran with, which the site may have decided rather than
+    // the form.
+    cache: cacheOn(plan),
+    cacheHostPath: str("cache.hostPath"),
+    cacheHostPathSuffix: str("cache.hostPathSuffix"),
+    cacheHistoryLimit: str("cache.historyLimit"),
+    cacheMaxSlots: str("cache.maxSlotsPerNode"),
+    // Per apply, so not on the plan: an upgrade that needs it asks again.
+    skipSchemaValidation: false,
     edits:
       plan.layers?.edit && Object.keys(plan.layers.edit).length > 0
-        ? toYamlish(plan.layers.edit)
+        ? toYaml(plan.layers.edit).trimEnd()
         : "",
   };
 }
 
-// The plan editor round-trips through text, so edits carried forward have to be
-// rendered back to YAML. Display-grade is enough: the server re-parses it.
-function toYamlish(tree: Record<string, unknown>): string {
-  return yamlLines(tree, 0).join("\n");
-}
-
-function yamlLines(value: Record<string, unknown>, indent: number): string[] {
-  const pad = " ".repeat(indent);
-  const out: string[] = [];
-  for (const [k, v] of Object.entries(value)) {
-    if (Array.isArray(v)) {
-      out.push(`${pad}${k}:`);
-      for (const item of v) {
-        if (item && typeof item === "object") {
-          const nested = yamlLines(item as Record<string, unknown>, indent + 4);
-          out.push(`${pad}  - ${nested[0].trim()}`, ...nested.slice(1));
-        } else {
-          out.push(`${pad}  - ${scalar(item)}`);
-        }
-      }
-    } else if (v && typeof v === "object") {
-      out.push(`${pad}${k}:`, ...yamlLines(v as Record<string, unknown>, indent + 2));
-    } else {
-      out.push(`${pad}${k}: ${scalar(v)}`);
-    }
+function cacheOn(plan: Plan): boolean {
+  let on = false;
+  for (const layer of layersOf(plan)) {
+    const c = plan.layers[layer]?.cache;
+    const v = c && typeof c === "object" ? (c as Record<string, unknown>).enabled : undefined;
+    if (typeof v === "boolean") on = v;
   }
-  return out;
-}
-
-function scalar(v: unknown): string {
-  if (typeof v === "string" && (v === "" || /[:#{}[\],&*?|<>=!%@`"']/.test(v))) {
-    return JSON.stringify(v);
-  }
-  return String(v);
+  return on;
 }

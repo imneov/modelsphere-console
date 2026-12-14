@@ -6,6 +6,11 @@ The ModelSphere community portal. A full-stack BFF that **owns identity** and
 **federates everything else**. It exists because the open-source inference stack
 (swiss and friends) has no user management, login, or unified entry point.
 
+## Login failures
+
+Only `401 invalid_grant` is shown as incorrect credentials; lookup, token issuance, and connectivity failures show service-unavailable guidance.
+Server logs retain the cause; the client receives no internal error details.
+
 ## Why a separate service (not part of swiss)
 
 swiss is a deploy control plane: near-stateless, "the cluster is the only source
@@ -95,7 +100,68 @@ unchanged. Moving either one moves both.
 
 ## Modules
 
-The console is a shell plus compile-time modules. A module is a feature area
+### SDK menu compatibility
+
+The Global menu declaration is the shared plugin contract. Console adapts its
+navigation to that declaration rather than redefining `menus` as one entry.
+
+```text
+menus[] -> all menu pages, including hidden route mappings
+routes  -> additional pages, merged with matching menu paths
+               |
+               v
+built-in pages + SDK menus/entries -> shared entry registry
+                                          |
+Console composition + SDK compositions -> reference resolution -> permissions -> sidebar/application switcher
+```
+
+| Declaration | Console mapping |
+|---|---|
+| `name`, `title`, `path` | menu identity/i18n key, label, absolute same-origin page path; query/hash paths fail explicitly |
+| component | explicit route first, then kebab-case `name` to PascalCase component; raw key fallback for existing Console plugins |
+| `hidden` | suppress navigation, retain route and permission checks |
+| `authKey` | page permission and sidebar filtering; backend authorization remains independent |
+| `parent` | legacy default contribution to a Console group; explicit compositions organize entries independently of module ownership |
+| `group`, `order` | merge equal group titles within a sidebar, sort entries using Global's default order 999 |
+| `scope`, `requiredScope` | platform or the current cluster; other contexts fail registration explicitly |
+| `children` | recursive menu tree; sibling ordering, expandable branches and active-ancestor expansion |
+
+Modules may mount below Global's three-segment `/{group}/{version}/{resource}`
+namespace, such as `/rise.io/v1/example`, or the existing Console `/{id}` root.
+One plugin may own multiple namespaces while retaining one module identity.
+Relative detail routes use the first top-level menu's namespace; absolute routes
+retain theirs. Every namespace is checked against reserved paths and other
+modules. An index without an explicit page redirects to the first visible,
+permitted, static own menu in that namespace; selecting that default never discards other menus. Menu permissions
+also apply to their descendant detail routes unless a more-specific menu
+declares a different permission.
+
+Only the most-specific visible menu is active, including on descendant detail
+routes. A contribution's `parent` changes sidebar ownership, not component,
+route, permission or translation ownership; when the target is unavailable,
+the menu is not reassigned to its source plugin's sidebar.
+
+Children inherit sidebar ownership and the nearest ancestor's permission unless
+they declare an override. Hidden or denied parents suppress their navigation
+subtree, not its route registrations. Detail routes use their closest menu's
+permission regardless of namespace. Icons use Lucide's official dynamic catalog;
+unknown names fail registration, omitted names use `puzzle`.
+
+Presentation modes change host chrome, not the plugin contract: minimal, classic
+and mixed-nav all render the same active-application navigation and guarded routes. The adapter
+does not create a Global Dock or boss/console viewport control plane;
+`scopes[].viewport` is not interpreted as a Console layout preference.
+Navigation is no longer a module-per-sidebar structure. Providers own pages;
+compositions own groups and reference ordering. `web/src/shell/console-navigation.ts`
+is the central Console composition, and Global composition plugins use the same
+registry and resolver. Legacy menus, including North Star/Canary, default to
+Console; business entries require placement. Only named compositions create
+independent applications, such as Dashboard. Provider scopes describe execution
+context, not application identity.
+See [the adaptation design](development/plugin-navigation-design.md) and
+[composition design](development/single-cluster-applications-design.md).
+
+The console is a shell plus built-in and installed runtime modules. A module is a feature area
 (iam, inferences, playground, router, docs, later container management); the shell owns everything
 around it.
 
@@ -103,7 +169,7 @@ around it.
 |---|---|
 | shell (`web/src/shell/`) | login, password reset, layout, sidebar, route guards, query client, session on every request |
 | module (`web/src/modules/<id>/`) | its pages, its API client, its overview cards |
-| `web/src/modules/index.ts` | which modules are installed, in sidebar order — plug in/out = one line |
+| `web/src/modules/index.ts` | which built-in feature providers are installed; presentation order belongs to `web/src/shell/console-navigation.ts` |
 
 A module exports one declaration (`ConsoleModule`, `web/src/shell/module.tsx`):
 
@@ -124,15 +190,19 @@ Rules:
 
 - A module imports from `@/shell` only, never from a file under it or from another module. One exception: `inferences` builds on swiss (see "The inferences module").
 - `permission` is a UI permission (a Role's `uiPermissions`); it guards the route and hides the menu entry.
+- `topbar: true` adds the page's menu entry to the header; `topbar: { label: "模型广场" }` gives it a separate header label without changing the sidebar or route.
+- The first home overview receives shell-owned session content through `ModuleOverviewProps.session`; it places this below cluster information, or renders it alone when inference viewing is forbidden. Without overview modules, Home renders the session itself.
 - Links go through `useModulePath()`: `p("catalog")` → `/inferences/catalog`. A leading `/` is still relative to the module.
 - API calls go through `apiFetch` (drop-in `fetch` with the session) or `request<T>` (JSON helper).
-- The sidebar opens the group of the module the current path is mounted under (`activeGroupTitle`), so a page with no menu entry -- a detail page -- still keeps its module's group open.
+- The sidebar opens the resolved composition group for the current path (`activeGroupKey`); detail pages retain their entry placement, and translated titles do not define group identity.
 - `validateModules` rejects duplicate ids/basePaths, shell-reserved paths and ids (`common`, `shell`: they are i18n namespaces) and pages declared twice at startup.
 - Text goes through `useT()` (see "i18n"); the declaration's `title` and menu labels stay Chinese.
 
-Deliberately not built: runtime loading, micro-frontends, cross-module slots. The
-earlier Cordis design (branch `docs/console-plugin-design`) is parked; revisit it
-when one of those is actually needed.
+Runtime plugins use `@modelsphere/plugin-sdk`, maintained in `web/packages/plugin-sdk`. A `modelsphere.dev/v1alpha1` Plugin CR registers an installed Helm release; Console reads its `plugin.yaml` and the release's `frontend/` files. SDK registration supplies the menu, components and internal routes. `/plugins/index.json` returns descriptors, and `/plugins/<cr-name>/*` serves the release's assets without Console credentials. Registration validates identity and collisions before adding a module. No CR adds no external module.
+
+Deployment uses the built bundle from the release's `frontend/` directory. Console watches Plugin CRs through an informer; enabling, disabling or deleting a CR changes the menu, routes and assets without a Console restart. Open tabs keep their registry until refreshed. A plugin with a backend is gated by `get` on `backends/<name>`; pages are never write-gated by the host, so the plugin hides its own mutations.
+
+See the [architecture](development/plugin-architecture.md) and [authoring and deployment guide](development/plugins.md).
 
 ### i18n
 
@@ -159,6 +229,7 @@ derived key, falling back to the literal:
 |---|---|
 | module `title` | `{id}:group.{title}` |
 | page `menu.label` | `{id}:menu.{pageKey(path)}`: `""` → `index`, `login-history` → `loginHistory` |
+| page `topbar.label` | `{id}:menu.{pageKey(path)}Topbar`; Chinese uses the declared label |
 
 So `group`/`menu` appear only in the non-Chinese files. `t()` returns one
 function per (locale, namespace): a fresh one per render would re-run every
@@ -232,14 +303,32 @@ service layout. It replaced the swiss module's own pages, Model Deployment at
 
 | Page | Path | Layout |
 |---|---|---|
+| Home dashboard | `/` | six capability/resource totals; primary 24-hour deployment curve beside capacity gauges, followed by the live service table and a two-column resources/activity row; cluster information and collapsed personal session in the right rail |
 | Inference services | `/inferences` | resource table, server-side paging, row menu |
 | Service detail | `/inferences/:release/details?namespace=…&tab=…` | header card over tabs: overview, instances, logs, events, cluster resources, health check, versions, activity, plan; SLO edited in a sheet from the header |
 | Model library | `/inferences/catalog?catalog=…&q=…` | card grid, facet filters in the URL (swiss's parameter names) |
-| Model detail | `/inferences/catalog/:name?catalog=…&version=…` | header card over variants and information tabs |
+| Model detail | `/inferences/catalog/:name?catalog=…&version=…` | header card over variants and information tabs; add, edit and delete variants on a writable catalog (see "Catalog writes") |
 | Nodes | `/inferences/nodes` | GPU KPIs, a card per GPU product, node table with pods, taints and conditions on expand |
 | Activity | `/inferences/runs?action=…&namespace=…&release=…` | every run, output on expand |
 | Site profile | `/inferences/site-profile` | grouped read view; edit in a sheet, form or YAML |
 | Setup | `/inferences/setup` | first run; swiss's gate sends an uninitialised site here |
+
+The home overview is gated by `swiss.view` and does not run `SwissScope`, so an uninitialised backend cannot redirect the whole console home to setup.
+
+| Dashboard data | Contract |
+|---|---|
+| Service total | server summary, not the six-row preview count |
+| Capability totals | all configured catalogs; non-deprecated models deduplicated by model/source/revision identity, recipes from all listed versions deduplicated by that identity/version/digest/variant id; any unreadable catalog keeps totals unknown |
+| Deployment curve | last 24 hours of completed audit operations by `startedAt`; changed successful installs are starts, changed successful apply/rollback are updates, failed install/apply/rollback are failures; not a history of Pods serving |
+| Timeline completeness | current Console reads only the published `/api/runs?limit=500` endpoint and aggregates on the client; reaching that cap is incomplete and never shown as a complete zero curve; no database remains unknown. It does not call the unmerged `/api/runs/timeline` prototype. Complete server-side aggregation and serving metrics require separately reviewed backend work before Console integration |
+| Cluster sidebar | name, namespace, deployment mode and swissd version from cluster info; distinct Kubernetes node versions from `Node.Kubelet`, never from the swissd version; ready/schedulable counts from node inventory |
+| Service state and instances | live release status for each preview row; a deployed Helm release alone is not serving |
+| Allocated GPUs | pod resource allocation, not GPU utilisation; `usageError` means unknown |
+| Resource charts | node allocation bars and GPU allocation/node online gauges from the existing nodes snapshot; unavailable readings stay unknown, with no synthetic GPU-utilisation or token/request history |
+| Refresh | services/status every 15 s, activity every 20 s, nodes every 30 s; no overview-wide refresh control, with local retries on read failures |
+| Read failures | inline error and retry, never a successful empty state |
+| Service preview | standard `ResourceTable` surface and title header; `pagination={false}` renders all supplied rows and `emptySize="compact"` bounds the empty state |
+| Activity preview | five recent operations in a compact `SectionCard` feed, with timestamps, result and detail links |
 
 Writes are right-side sheets, as Rise Global's are:
 
@@ -248,6 +337,8 @@ deploy / upgrade sheet:  form (anchored, collapsible sections) -> compose -> dry
 rollback sheet:          diff of the revision -> note -> rollback(expectRevision)
 SLO sheet:               swiss's SLO form (save, reset)
 uninstall:               ConfirmDialog, typed to confirm
+variant sheet:           file YAML (add: a copy of the default variant) -> check (dryRun) -> commit (If-Match | If-None-Match: *)
+delete variant:          ConfirmDialog, typed to confirm; If-Match read at confirm time
 ```
 
 | Part | Where it comes from |
@@ -286,13 +377,77 @@ Not there yet:
 - **Search on the services list.** swissd pages its list (at most 100 a page) and
   takes no query; filtering one page on the client would miss the others. It
   needs `?q=` on swissd's `/api/deployments`.
-- **swiss's panels and the route directive texts are English.** They are swiss's,
-  and swiss's pages have no Chinese yet.
+- **swiss's panels are English.** They are swiss's, and swiss's pages have no Chinese yet. Route option labels are translated by inferences; untranslated help and new options use the engine's text.
 - **Cluster resources needs a recent swissd.** An older one (0.5.6, for one) has
   no `/objects`: the tab says so, and the install track reports the route and
   scaler as unreadable rather than absent.
 - **Upgrade picks chart versions through `/api/catalog/:name/chart-versions`**,
   which swissd has from 0.6.2 (swiss #13).
+
+### Deploy route options
+
+The deploy and upgrade form reads the running openresty's catalog instead of treating bundled defaults as deployment defaults (console #52; [agreed design](development/route-options-catalog.md)).
+
+```text
+DeploySheet -> GET /api/llm/route-options[?route=<existing>]
+            -> configured gateway -> /<route>/_route_opts
+            -> common grouped rows + advanced picker + runtime state
+```
+
+| Concern | Decision |
+|---|---|
+| Authorization | Console login and `get backends` for `llm`, the same grant as the inference proxy |
+| New deployment | Probe existing ConfigMap routes for a catalog; never show their per-route values as the new deployment's |
+| Upgrade | Query the recorded route, display `value` and `set` separately from saved overrides |
+| Defaults | Live `fallback` supplies placeholders; no copied values are submitted automatically |
+| Legacy or empty gateway | 404 uses bundled metadata with all fallback values stripped |
+| Other failures | Surface a catalog warning; do not claim a deployment default |
+| Text | Per-key locale translations where present; new options retain engine text |
+| Ownership | Inferences adapts the Swiss metadata without editing the copied upstream module |
+
+### In-flight generation recovery
+
+The deploy and upgrade forms expose the charts' existing `continuationGateway` values (console #63).
+
+```text
+form -> recovery values -> adaptive compose -> optional timeout reset -> validate -> diff -> apply
+nginx -> continuation gateway -> CART -> engine
+```
+
+| Concern | Decision |
+|---|---|
+| Controls | Enable gateway, actual model identity, idle timeout, continuation execution and tool-call buffering |
+| Upgrade state | Seed from the stored plan once; query refreshes preserve edits |
+| Validation | Check all recorded plan layers, chart compatibility, CART, ModelRoute, actual model, timeout and engine |
+| Advanced YAML | Preserve precedence; stop when its effective settings differ from the recovery controls |
+| Timeout reset | Clearing removes a retained form override by recomposing the validated form without `fromRelease`, pinned to the resolved source and chart |
+| Integrity | Recovery and adaptive cleanup share source pinning and normalized plan comparison; reject unrelated changes |
+| Ownership | Existing plan API and chart values; copied Swiss sources remain unchanged |
+
+### Unpublished Monitor integration
+
+`modules/inferences/features.ts` holds the single compile-time `ENABLE_MONITOR` flag, false until the Monitor backend is public (console #76).
+
+| Concern | Decision |
+|---|---|
+| Deploy / upgrade | Hide Monitor and its model/GPU inputs; public defaults and form requests explicitly disable it |
+| Profile | Hide the Monitor ConfigMap form field and summary; retain stored profile data |
+| ServiceMonitor | Independent Prometheus Operator integration; visible and configurable as before |
+| Re-enable | Change the one flag and rebuild; the existing controls, translations and request handling remain |
+| Ownership | Console adapter applies public defaults; copied Swiss UI is unchanged |
+
+### Adaptive concurrency form
+
+The master switch and every `needsAdaptive` field share one section (console #75); the floor fraction has its own label.
+
+| Concern | Decision |
+|---|---|
+| Groups | Gateway `needsAdaptive` metadata decides membership; known `adaptive_cc_*` keys are recognized without a live catalog |
+| Off | Hide dependent common/advanced inputs, clear their entered values, and prevent adding adaptive custom keys while off |
+| Capacity | `default_max` remains in Capacity & failover; it governs limits even with adaptive control off |
+| Upgrade removal | Swiss `fromRelease` recursively retains omitted map keys. Compose normally first for its model-move/chart validation; if stale adaptive form keys survive, recompose the full validated form with those keys removed, pinned to the just-resolved model/version/chart |
+| Integrity | Preserve unrelated form values and explicit advanced YAML; reject source/chart identity or other layer changes between the two compositions |
+| Application | Only the cleaned plan enters the existing diff/revision/apply flow; composition performs no workload write |
 
 ### Workload reads (`/api/k8s/...`)
 
@@ -407,6 +562,28 @@ per namespace they name, on `configmaps` and `secrets`. No `resourceNames`,
 because the profile is what names the route ConfigMap and the key Secret, and a
 chart cannot know at render time what a ConfigMap will say later. Nothing reads
 the Service: the address is assembled from the reference.
+
+### Catalog writes
+
+The model library edits a writable catalog through swissd, under `/api/deploy`
+like the rest of swiss: swissd stands in for the catalog's address and passes its
+catalog-server API through as it is, adding the token it keeps in its own Secret
+(swiss's `docs/swiss-design.md`). So the page calls catalog-server's own paths
+(model-catalog's `docs/openapi.yaml`) below `/api/deploy/catalogs/<name>/api/v2/`.
+Console adds nothing to the path.
+
+| Concern | Decision |
+|---|---|
+| Which catalogs | those the site profile marks `writable` and whose token is set (`GET /api/deploy/secrets` lists keys, never values); the model page links to the site profile when the token is missing |
+| Token | a field of the profile editor, shown once a catalog is ticked writable; optional, so a missing token never blocks a profile save (the field, the profile page and the model page say it is missing); after the profile saves, typed tokens are written to `<profile>-secrets` and the tokens of catalogs no longer writable removed |
+| Authorization | the `swiss` backend's verbs: `update` adds or replaces a variant and sets a token, `delete` deletes either |
+| Author | catalog-server names the commit's author by the token, so every console edit is the token owner's; the console user is not recorded yet |
+| Setup | an empty catalog (`GET init` says so) offers **Set up this catalog** instead of editing: `site` and `repo`, starting from the catalog's URL in the profile, then `POST init` |
+| Settings, model | **Catalog settings** (`catalog.yaml`) in the library toolbar and **Edit model** (`metadata.yaml`) on a model's page: the file at its digest, checked then committed |
+| New model | **New model** in the library toolbar, with fields for its name and first variant id that write into both files: `metadata.yaml` and a first variant copied from one the catalog has, in one commit (catalog-server's `POST models`); the page then opens the new model |
+| Freshness | swissd drops its cached index on a write, so the page refetches and shows the commit |
+
+Console owns no catalog storage and publishes no index of its own. A writable catalog is a catalog-server the site profile names; an install whose own catalog is a static index gets one from the swiss chart, which vendors catalog-server since 0.7.0 (`swiss.catalogServer`; the chart README covers enabling it, its token, and the profile entry). A console-hosted catalog was rejected: it would duplicate catalog-server's repository and write API, and its publication would be deprecated schema v1, which the LLMSvc backend cannot deploy.
 
 ## Playground
 
@@ -586,9 +763,26 @@ generates the TypeScript client from it, replacing the hand-written types in
 
 ## Rise Global target
 
-Not in scope now. The module contract keeps the door open: pages take no props
-from the shell, links and fetches go through shell functions, and backend
-requests carry the same headers Global's apiserver sets.
+Console adapts supported plugin declarations to its own shell, rather than
+reproducing Global's behavior. The module contract keeps pages independent of
+the shell; links and fetches go through host functions, and backend requests
+carry authenticated identity headers.
+
+### Single-cluster applications
+
+The open-source target is the cluster Console already connects to, with no
+cluster management, selection or cross-cluster gateway. The rollout is tracked
+in [#145](https://github.com/modelsphere/console/issues/145) and the
+[single-cluster application design](development/single-cluster-applications-design.md).
+
+| Concern | Current decision |
+| --- | --- |
+| Application launcher | Shared lightweight dialog in all layouts; no separate dock or Global viewport policy |
+| Metadata | Provider scopes describe context; navigation compositions supply application titles, icons, referenced groups and landing paths |
+| Access | Select only registered visible static menus after permissions and backend capability filtering |
+| Application context | URL-derived active application; Console return entry; refresh and history preserve context without stored selection |
+| Navigation | Build the active composition directly from the shared registry; retain route guards and all three appearance layouts |
+| Dashboard status | Original Charts install and original resource lists/details work through current-cluster context, business-entry composition and existing-authorized backend proxies |
 
 ## Known debt
 
@@ -609,3 +803,13 @@ requests carry the same headers Global's apiserver sets.
 | P7 | Container management modules, moved over from Rise Global. |
 
 Each phase is independently committable and verifiable.
+
+## Shared UI support for remote plugins
+
+Model Fleet builds against the same `@modelsphere/ui` source that Console exposes at runtime.
+
+| Decision | Reason |
+|---|---|
+| Export `DetailLoadState` and its props from the UI package | Loading and unavailable detail pages retain the same title, navigation and tabs without importing Console modules. |
+| Keep `useListState` independent of the router | A caller supplies its list and history-entry identities; only the latest entry per list is retained in memory. |
+| Make hover expansion opt-in | Existing click-only tables keep their behavior. Mouse previews do not mutate controlled expansion keys, while keyboard and touch controls stay available. |

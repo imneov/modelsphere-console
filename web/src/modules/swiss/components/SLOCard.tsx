@@ -11,6 +11,8 @@ import { Input } from "@swiss/components/ui/input";
 import { Switch } from "@swiss/components/ui/switch";
 import { messageOf, useToast } from "@swiss/components/ui/toast";
 import { ErrorState, Loading } from "@swiss/components/States";
+import type { ServicePolicySLO } from "@/extensions/types";
+import { useT } from "@/modules/inferences/i18n";
 import { cn } from "@swiss/lib/utils";
 
 const TYPES = ["avg", "p50", "p80", "p90", "p95", "p99"];
@@ -23,25 +25,36 @@ const TYPES = ["avg", "p50", "p80", "p90", "p95", "p99"];
 // stores priority as high or normal and no tier in between, a save merges so
 // only Reset clears a field, and it never creates a requirement — so with none
 // installed there is nothing here to edit.
-function useSLOForm(namespace: string, release: string, onSaved?: () => void) {
+function useSLOForm(namespace: string, release: string, onSaved?: () => void, sloPolicy?: ServicePolicySLO) {
   const qc = useQueryClient();
-  const slo = useQuery({
+  const inherited = !!sloPolicy?.inherited;
+  const sloQuery = useQuery({
     queryKey: ["slo", namespace, release],
     queryFn: () => deployApi.slo(namespace, release),
+    enabled: !inherited,
     retry: false,
   });
-  const [form, setForm] = useState<Draft | null>(null);
+  const effectiveData = inherited ? sloPolicy?.config : sloQuery.data;
+  const slo = { ...sloQuery, data: effectiveData };
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const inheritedForm = useMemo(
+    () => (inherited && sloPolicy?.config ? draftOf(sloPolicy.config) : null),
+    [inherited, sloPolicy?.config],
+  );
 
   // Wait out a refetch: a popup opened a second time starts from the cache,
   // and a draft seeded from it would save over whatever changed since.
   useEffect(() => {
-    if (!slo.data || slo.isFetching || form) return;
-    setForm(draftOf(slo.data));
-  }, [slo.data, slo.isFetching, form]);
+    if (inherited || !sloQuery.data || sloQuery.isFetching || draft) return;
+    setDraft(draftOf(sloQuery.data));
+  }, [inherited, sloQuery.data, sloQuery.isFetching, draft]);
+
+  const form = inherited ? inheritedForm : draft;
+  const setForm = setDraft;
 
   const written = (next: SLOConfig) => {
     qc.setQueryData(["slo", namespace, release], next);
-    setForm(draftOf(next));
+    setDraft(draftOf(next));
     void followWrite(qc, namespace, release);
   };
 
@@ -70,7 +83,7 @@ function useSLOForm(namespace: string, release: string, onSaved?: () => void) {
   // What is stored, to compare the draft against: a save that sends the values
   // already on the object is a write nobody asked for, and on a requirement
   // parked at a tier this API cannot express it would quietly flatten it.
-  const stored = useMemo(() => (slo.data ? draftOf(slo.data) : null), [slo.data]);
+  const stored = useMemo(() => (effectiveData ? draftOf(effectiveData) : null), [effectiveData]);
   const changed = JSON.stringify(form) !== JSON.stringify(stored);
   return { slo, form, setForm, save, reset, changed, busy: save.isPending || reset.isPending };
 }
@@ -104,13 +117,19 @@ export function SLOCard({
   namespace,
   release,
   canEdit,
+  sloPolicy,
+  onSaved,
 }: {
   namespace: string;
   release: string;
   canEdit: boolean;
+  sloPolicy?: ServicePolicySLO;
+  onSaved?: () => void;
 }) {
-  const f = useSLOForm(namespace, release);
+  const t = useT();
+  const f = useSLOForm(namespace, release, onSaved, sloPolicy);
   const { slo, form } = f;
+  canEdit = canEdit && sloPolicy?.canEdit !== false && !sloPolicy?.inherited;
 
   if (!form) return slo.error ? <ErrorState what="SLO" error={slo.error} /> : <Loading what="SLO" />;
 
@@ -134,6 +153,11 @@ export function SLOCard({
       </CardHeader>
 
       <CardContent className="divide-y pt-0">
+        {sloPolicy?.inherited && sloPolicy.source?.namespace && sloPolicy.source?.name && (
+          <p className="py-3 text-sm text-muted-foreground">
+            {t("slo.inherited", { source: `${sloPolicy.source.namespace}/${sloPolicy.source.name}` })}
+          </p>
+        )}
         <SLOFields f={f} canEdit={canEdit} />
       </CardContent>
     </Card>
@@ -301,13 +325,13 @@ function SLOFields({ f, canEdit }: { f: SLOForm; canEdit: boolean }) {
 
       <Row
         label="Bounds"
-        hint="The floor the scaler never goes below and the ceiling it never passes. The floor counts replicas or concurrency; the ceiling is always replicas. An empty ceiling leaves the stored value alone — only Reset clears it."
+        hint="The floor the scaler never goes below and the ceiling it never passes. The floor counts replicas, pdengine or concurrency. The ceiling shares the floor type, and a concurrency floor caps replicas. On a pd release replica means slices and pdengine means total engines. An empty ceiling leaves the stored value alone — only Reset clears it."
       >
         <div className="flex items-center gap-2">
           <Select
             value={form.minType}
             disabled={!editable}
-            options={["replica", "concurrency"]}
+            options={["replica", "pdengine", "concurrency"]}
             className="w-32"
             onChange={(minType) => setForm({ ...form, minType })}
           />
@@ -391,7 +415,7 @@ interface Draft {
   otps: MetricRow[];
 }
 
-function draftOf(data: SLOConfig): Draft {
+export function draftOf(data: SLOConfig): Draft {
   // swissd sends both; highPriority is what the SLO server actually stored.
   return {
     highPriority: data.highPriority ?? (data.priority ?? 0) >= 10,
@@ -409,7 +433,7 @@ function rowsOf(section?: SLOSection): MetricRow[] {
   return metrics.map((m) => ({ type: m.type, threshold: String(m.threshold) }));
 }
 
-function editOf(form: Draft) {
+export function editOf(form: Draft) {
   const body: {
     highPriority?: boolean;
     minimumDeployment?: SLOBound;
@@ -421,7 +445,8 @@ function editOf(form: Draft) {
   const min = intOf(form.minValue);
   if (min != null) body.minimumDeployment = { type: form.minType, value: min };
   const max = intOf(form.maxValue);
-  if (max != null) body.maximumDeployment = { type: "replica", value: max };
+  // The ceiling uses the floor's type. A concurrency floor still caps replicas.
+  if (max != null) body.maximumDeployment = { type: form.minType === "concurrency" ? "replica" : form.minType, value: max };
   const ttft = metricsOf(form.ttft);
   const otps = metricsOf(form.otps);
   if (ttft) body.ttft = { default: { metrics: ttft } };

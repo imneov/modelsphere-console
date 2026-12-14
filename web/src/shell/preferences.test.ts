@@ -14,7 +14,7 @@ function memoryStorage(initial?: unknown) {
 describe("readLayout", () => {
   it("defaults to Global's factory layout when nothing is stored", () => {
     expect(readLayout(memoryStorage())).toBe(DEFAULT_LAYOUT);
-    expect(DEFAULT_LAYOUT).toBe("minimal");
+    expect(DEFAULT_LAYOUT).toBe("mixed-nav");
   });
 
   it("reads a layout Global wrote", () => {
@@ -22,7 +22,7 @@ describe("readLayout", () => {
   });
 
   it("falls back for a Global layout this console does not render", () => {
-    expect(readLayout(memoryStorage({ v: 4, theme: { layout: "sidebar-mixed-nav" } }))).toBe(DEFAULT_LAYOUT);
+    expect(readLayout(memoryStorage({ v: 4, theme: { layout: "unsupported-layout" } }))).toBe(DEFAULT_LAYOUT);
   });
 
   it("survives corrupt storage", () => {

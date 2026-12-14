@@ -32,6 +32,20 @@ Open the [Model Library](/inferences/catalog):
 
 Most fields can stay empty and take the site profile's and chart's defaults.
 
+**Adaptive concurrency** groups the master switch, floor fraction, absolute floor, start point, idle hold, and TTFT decisions together; its internal knobs are available under **Advanced adaptive options**. Turning the switch off hides and clears the group's entered values; turning it back on does not restore them. **Default peer maximum** stays in **Capacity & failover** and still applies when adaptive concurrency is off; it also influences the static maximum used for adaptive bounds. Review the diff before confirming an upgrade.
+
+## Generation recovery
+
+Enable **Routing → Generation recovery** in the deploy or upgrade form. Enter the **Actual model** whose weights are deployed, such as `kimi-k3` or `glm-5.3`. This selects the continuation strategy; it is not the client-facing served name.
+
+- Requires **CART**, **Publish a route**, and `sglang` chart **0.8.11+** or `vllm` chart **0.8.9+**. Composing the plan checks these conditions.
+- **Stream idle timeout** is the time without a chunk after streaming starts; clearing removes the stored form timeout override and inherits catalog, site and chart settings.
+- **Resume interrupted responses** is on by default; off detects and logs interruptions without sending a continuation request.
+- **Buffer tool calls** holds arguments until a complete call can be sent together, so interrupted calls can be regenerated.
+- Requests flow through `openresty → continuation gateway → CART → inference instance`. The gateway is deployed with the model release; review and confirm the diff before applying.
+- Unsupported requests, including structured JSON output, pass through. Verify the actual model and engine combination against the [gateway compatibility documentation](https://github.com/modelsphere/continuation_gateway).
+- Upgrades carry the configured recovery settings forward. Turn the switch off, compose and confirm to remove the gateway. Advanced YAML takes precedence over the form; if it overrides the recovery controls, update it before composing the plan.
+
 ## 3. Review and confirm
 
 **Compose plan** opens the review:
@@ -44,7 +58,9 @@ Click **Deploy** to confirm.
 
 ## 4. Wait until ready
 
-Watch the [Inference Services](/inferences) list:
+Search by instance name, model or route, and filter by namespace and status. Filters are stored in the URL and apply across all backend pages. Open a row to inspect the instance; the detail page’s back action restores the list’s filters, page and visible columns. Page and column settings are kept in memory for that navigation entry and reset on a browser reload.
+
+Watch the [Inference Instances](/inferences) list:
 
 | State | Meaning |
 |---|---|
@@ -75,8 +91,29 @@ From a row's actions in the list, or the top of the detail page:
 - **Roll back**: pick a revision under Versions to restore its plan as it was. To change settings, upgrade instead.
 - **Edit SLO**: the latency and throughput targets and the replica bounds the scaler works with. Services deployed without SLO need it switched on in an upgrade first.
 - **Uninstall**: stops the service and deletes its pods; the activity log is kept. Reinstalling loads the weights again.
+- While pods are still terminating the service stays listed as **Uninstalling**; upgrade, roll back, SLO edits and uninstall stay disabled until it disappears.
 
 "Behind catalog" in the list means the catalog has a newer version to upgrade to; "Untracked" means the release was not deployed by Swiss and cannot be upgraded here.
+
+## Edit a catalog's variants
+
+A catalog-server catalog can be edited from a model's page. In the [Site profile](/inferences/site-profile) editor, tick the catalog **Writable** and enter its catalog-server **Write token**; swissd keeps the token in its own Secret. Any later change to the catalog other than **Default** (its URL, its name, unticking **Writable**) removes the token: enter it again with the change. Saving checks the token with the catalog server first, a new catalog's too: if the server does not accept it or cannot be reached, nothing is saved and the editor says why. Each change is one commit to the catalog.
+
+| Action | Where | What to know |
+|---|---|---|
+| Set up an empty catalog | **Set up this catalog** in the model library's toolbar | where the catalog is served and its repository; until then it takes no models |
+| Catalog settings | **Catalog settings** in the model library's toolbar | its `catalog.yaml`: `site`, `raw`, `repo` |
+| Add a model | **New model** in the model library's toolbar | its name and first variant id, its `metadata.yaml`, and the variant, copied from one the catalog has |
+| Edit a model | **Edit model** in a model's header | its `metadata.yaml`: description, default variant, tuning |
+| Add a variant | **Add variant** in the header | starts as a copy of the default variant at version 1.0.0; set its `id`, which is also its file name |
+| Edit | the variant card's `⋯` menu | raise `version` on every change (**Raise version** does it); **Check** validates without committing |
+| Delete | the variant card's `⋯` menu | refused for the default variant, one a tuning result names, or the model's last; its history stays |
+
+- A writable catalog is labelled **Writable** in the model library's catalog selector.
+- If someone changed the file after you opened it, saving says so; reload it and edit again.
+- Commits are authored by the token's owner, not by you.
+- If the token is changed or removed on the catalog server later, the next change says so; enter the new one in the Site profile editor.
+- Editing needs the model deployment backend's (`swiss`) permissions: `update` to add or edit a variant or set a token, `delete` to delete either.
 
 ## Nodes and activity
 

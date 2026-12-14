@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Badge, Button, PropertyList, SectionCard, cn } from "@modelsphere/ui";
 import { CircleCheck, CircleDashed, CircleX, Loader2, TriangleAlert } from "lucide-react";
@@ -13,13 +14,16 @@ import {
   type ReleaseStatus,
   type Run,
 } from "@swiss/lib/api";
-import { pick } from "@swiss/components/ReleaseObjects";
+import { pick, useAutoscaling } from "@swiss/components/ReleaseObjects";
+import { isUninstalling } from "@swiss/lib/phase";
 import { AccessPoint } from "@swiss/components/Endpoint";
 import { useT } from "@/modules/inferences/i18n";
 import { installSteps, modelLine, releaseState, type Step, type StepState } from "@/modules/inferences/lib";
 import { StatusDot } from "@/modules/inferences/components/StatusDot";
+import { InstallMethodLabel } from "@/modules/inferences/components/InstallMethodLabel";
 import { LoadHint } from "@/modules/inferences/components/LoadHint";
 import { EventRow, useReleaseEvents } from "@/modules/inferences/tabs/Events";
+import { RunDetailSheet } from "@/modules/inferences/components/RunsTable";
 
 const RECENT = 5;
 
@@ -52,8 +56,9 @@ export function Overview({
     queryKey: ["runs", namespace, release],
     queryFn: () => api.runs({ namespace, release, limit: 200 }),
   });
+  const autoscale = useAutoscaling(namespace, release).data;
 
-  if (!s.exists && !p) {
+  if (!s.exists && !p && !isUninstalling(s)) {
     return <p className="rounded-lg border border-dashed p-6 text-muted-foreground">{t("detail.notFound")}</p>;
   }
 
@@ -62,6 +67,7 @@ export function Overview({
     pick<ModelRouteSpec, ModelRouteStatus>(objects, "ModelRoute"),
     pick<LLMScalerSpec, LLMScalerStatus>(objects, "LLMScaler"),
     objectsUnreadable,
+    autoscale,
   );
   const updated = p?.updatedAt ?? p?.startedAt;
   const catalog = source && [source.catalogName ?? source.catalog, source.ref].filter(Boolean).join(" @ ");
@@ -79,7 +85,7 @@ export function Overview({
                 value: (
                   <span className="inline-flex flex-wrap items-center gap-2">
                     <StatusDot state={releaseState(s)} />
-                    {s.helmStatus && <Badge variant="outline">helm {s.helmStatus}</Badge>}
+                    {s.helmStatus && s.helmStatus !== "uninstalling" && <Badge variant="outline">helm {s.helmStatus}</Badge>}
                   </span>
                 ),
               },
@@ -87,6 +93,7 @@ export function Overview({
               { label: t("detail.fields.catalog"), value: catalog },
               { label: t("detail.fields.chart"), value: plan && `${plan.chart.name}-${plan.chart.version}` },
               { label: t("detail.fields.revision"), value: s.exists ? String(s.revision) : undefined },
+              { label: t("deploy.fields.applyWith"), value: s.backend && <InstallMethodLabel method={s.backend} /> },
               { label: t("detail.fields.route"), value: s.route && <code className="font-mono text-xs">/{s.route}/</code> },
               { label: t("detail.fields.namespace"), value: namespace },
               { label: t("detail.fields.updated"), value: updated && formatDateTime(updated) },
@@ -103,6 +110,7 @@ export function Overview({
               ))}
             </ol>
             {p?.error && <Callout tone="bad">{p.error}</Callout>}
+            {isUninstalling(s) && <Callout tone="warn">{t("overview.uninstallingHint")}</Callout>}
             {p?.phase === "applying" && <Callout tone="warn">{t("overview.applyingHint")}</Callout>}
             <LoadHint status={s} onViewInstances={onViewInstances} />
             {s.warning && <Callout tone="warn">{s.warning}</Callout>}
@@ -117,6 +125,7 @@ export function Overview({
       <div className="space-y-4">
       <SectionCard
         title={t("events.recent")}
+        loading={events.isPending && !events.error}
         summary={t("events.recentHint", { n: RECENT })}
         actions={
           <Button variant="outline" size="sm" onClick={onAllEvents}>
@@ -126,8 +135,6 @@ export function Overview({
       >
         {events.error ? (
           <p className="text-sm text-muted-foreground">{t("events.noAccess", { error: events.error.message })}</p>
-        ) : events.isPending ? (
-          <p className="text-sm text-muted-foreground">{t("common:status.loading")}</p>
         ) : events.events.length === 0 ? (
           <p className="text-sm text-muted-foreground">{t("events.empty")}</p>
         ) : (
@@ -140,6 +147,7 @@ export function Overview({
       </SectionCard>
       <SectionCard
         title={t("overview.recent")}
+        loading={runs.isPending}
         summary={t("overview.recentHint", { n: RECENT })}
         actions={
           <Button variant="outline" size="sm" onClick={onAllRuns}>
@@ -147,41 +155,50 @@ export function Overview({
           </Button>
         }
       >
-        <RecentRuns runs={runs.data?.runs.slice(0, RECENT)} hasStore={runs.data?.hasStore ?? true} loading={runs.isPending} />
+        <RecentRuns runs={runs.data?.runs.slice(0, RECENT)} hasStore={runs.data?.hasStore ?? true} />
       </SectionCard>
       </div>
     </div>
   );
 }
 
-function RecentRuns({ runs, hasStore, loading }: { runs?: Run[]; hasStore: boolean; loading: boolean }) {
+function RecentRuns({ runs, hasStore }: { runs?: Run[]; hasStore: boolean }) {
   const t = useT();
-  if (loading) return <p className="text-sm text-muted-foreground">{t("common:status.loading")}</p>;
+  const [selected, setSelected] = useState<Run | null>(null);
   if (!hasStore) return <p className="text-sm text-muted-foreground">{t("overview.noStore")}</p>;
   if (!runs?.length) return <p className="text-sm text-muted-foreground">{t("overview.noRuns")}</p>;
   return (
-    <ol className="space-y-3">
-      {runs.map((r) => (
-        <li key={r.id} className="flex gap-2.5">
-          <span className={cn("mt-1.5 size-2 shrink-0 rounded-full", r.error ? "bg-destructive" : r.changed ? "bg-success" : "bg-muted-foreground/60")} />
-          <div className="min-w-0 flex-1 text-sm">
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="font-medium">
-                {r.action}
-                {r.revision !== undefined && <span className="ml-1.5 font-normal text-muted-foreground">r{r.revision}</span>}
-              </span>
-              <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{formatDateTime(r.startedAt)}</span>
-            </div>
-            {r.actor && <div className="text-xs text-muted-foreground">{r.actor}</div>}
-            {(r.error || r.note) && (
-              <div className={cn("mt-0.5 line-clamp-2 text-xs", r.error ? "text-destructive" : "text-muted-foreground")} title={r.error ?? r.note}>
-                {r.error ?? r.note}
+    <>
+      <ol className="space-y-1.5">
+        {runs.map((r) => (
+          <li key={r.id}>
+            <button
+              type="button"
+              onClick={() => setSelected(r)}
+              className="flex w-full gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-muted/60"
+            >
+              <span className={cn("mt-1.5 size-2 shrink-0 rounded-full", r.error ? "bg-destructive" : r.changed ? "bg-success" : "bg-muted-foreground/60")} />
+              <div className="min-w-0 flex-1 text-sm">
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="font-medium">
+                    {t(`runsPage.actions.${r.action}`, { defaultValue: r.action })}
+                    {r.revision !== undefined && <span className="ml-1.5 font-normal text-muted-foreground">r{r.revision}</span>}
+                  </span>
+                  <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{formatDateTime(r.startedAt)}</span>
+                </div>
+                {r.actor && <div className="text-xs text-muted-foreground">{r.actor}</div>}
+                {(r.error || r.note) && (
+                  <div className={cn("mt-0.5 line-clamp-2 text-xs", r.error ? "text-destructive" : "text-muted-foreground")} title={r.error ?? r.note}>
+                    {r.error ?? r.note}
+                  </div>
+                )}
               </div>
-            )}
-          </div>
-        </li>
-      ))}
-    </ol>
+            </button>
+          </li>
+        ))}
+      </ol>
+      <RunDetailSheet run={selected} onClose={() => setSelected(null)} />
+    </>
   );
 }
 

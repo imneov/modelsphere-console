@@ -15,12 +15,14 @@ func TestValidateBackends(t *testing.T) {
 		wantErr string
 	}{
 		{"valid", []Backend{ok}, ""},
+		{"valid oapis", []Backend{{Name: "swiss", Prefix: "/oapis/swiss.modelsphere.dev/v1alpha1", URL: ok.URL}}, ""},
 		{"missing url", []Backend{{Name: "swiss", Prefix: "/api/deploy"}}, "needs url, or a gateway"},
 		{"missing name", []Backend{{Prefix: "/api/deploy", URL: ok.URL}}, "needs name and prefix"},
 		{"missing prefix", []Backend{{Name: "swiss", URL: ok.URL}}, "needs name and prefix"},
-		// Outside /api/ the auth middleware treats the path as a public SPA route.
-		{"prefix outside /api", []Backend{{Name: "swiss", Prefix: "/deploy", URL: ok.URL}}, "under /api/"},
-		{"prefix is /api itself", []Backend{{Name: "swiss", Prefix: "/api", URL: ok.URL}}, "under /api/"},
+		// Outside /api/ and /oapis/ the auth middleware treats the path as a public SPA route.
+		{"prefix outside /api", []Backend{{Name: "swiss", Prefix: "/deploy", URL: ok.URL}}, "under /api/ or /oapis/"},
+		{"prefix is /api itself", []Backend{{Name: "swiss", Prefix: "/api", URL: ok.URL}}, "under /api/ or /oapis/"},
+		{"prefix is /oapis itself", []Backend{{Name: "swiss", Prefix: "/oapis", URL: ok.URL}}, "under /api/ or /oapis/"},
 		{"prefix shadows iam", []Backend{{Name: "x", Prefix: "/api/iam", URL: ok.URL}}, "reserved"},
 		{"prefix shadows me", []Backend{{Name: "x", Prefix: "/api/me", URL: ok.URL}}, "reserved"},
 		{"prefix shadows router", []Backend{{Name: "x", Prefix: "/api/router", URL: ok.URL}}, "reserved"},
@@ -120,6 +122,34 @@ func TestBackendAPIKey(t *testing.T) {
 	}
 	if got := base.APIKey(); got != "" {
 		t.Fatalf("APIKey() = %q for a backend naming none, want empty", got)
+	}
+}
+
+func TestValidateBackendAccessRules(t *testing.T) {
+	base := BackendAccessRule{PathPrefix: "/policies", Methods: []string{"POST"}, ResourceName: "autotune-settings", Verb: "create"}
+	testCases := []struct {
+		name    string
+		rules   []BackendAccessRule
+		wantErr string
+	}{
+		{"separate methods", []BackendAccessRule{base, {PathPrefix: "/policies", Methods: []string{"PUT"}, ResourceName: "autotune-settings", Verb: "update"}}, ""},
+		{"catch-all", []BackendAccessRule{base, {PathPrefix: "/", Methods: []string{"POST"}, ResourceName: "autotune-unmapped", Verb: "create"}}, ""},
+		{"duplicate method", []BackendAccessRule{base, base}, "duplicate rule"},
+		{"trailing slash", []BackendAccessRule{{PathPrefix: "/policies/", Methods: base.Methods, ResourceName: base.ResourceName, Verb: base.Verb}}, "clean backend-relative path"},
+		{"missing resource name", []BackendAccessRule{{PathPrefix: "/policies", Methods: base.Methods, Verb: base.Verb}}, "methods and resourceName"},
+		{"unsupported method", []BackendAccessRule{{PathPrefix: "/policies", Methods: []string{"post"}, ResourceName: base.ResourceName, Verb: base.Verb}}, "unsupported HTTP method"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := Backend{Name: "autotune", Prefix: "/api/autotune", URL: "http://autotune:8000/api", AccessRules: tc.rules}
+			err := validateBackend(backend)
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
+			}
+		})
 	}
 }
 

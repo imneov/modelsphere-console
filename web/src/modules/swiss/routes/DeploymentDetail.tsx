@@ -16,6 +16,7 @@ import {
 import {
   api,
   deployApi,
+  type AutoscaleState,
   type LLMScalerSpec,
   type LLMScalerStatus,
   type ModelRouteSpec,
@@ -32,11 +33,14 @@ import { Dialog } from "@swiss/components/ui/dialog";
 import { Field, Input } from "@swiss/components/ui/input";
 import { CatalogModelDiff } from "@swiss/components/CatalogModelDiff";
 import { Provenance } from "@swiss/components/Provenance";
-import { ReleaseObjects, pick, useReleaseObjects } from "@swiss/components/ReleaseObjects";
+import { ReleaseObjects, pick, useAutoscaling, useReleaseObjects } from "@swiss/components/ReleaseObjects";
+import { enginesMove, scalerFailing, scalerHold } from "@swiss/lib/scaler";
 import { AccessPoint } from "@swiss/components/Endpoint";
 import { ReleaseStatus } from "@swiss/components/ReleaseStatus";
 import { SLODialog } from "@swiss/components/SLOCard";
 import { ErrorState, Loading } from "@swiss/components/States";
+import { METHODS } from "@swiss/components/InstallMethod";
+import { isUninstalling } from "@swiss/lib/phase";
 import { cn, timeAgo } from "@swiss/lib/utils";
 
 export function DeploymentDetail() {
@@ -79,7 +83,9 @@ export function DeploymentDetail() {
   if (status.error) return <ErrorState what={release} error={status.error} />;
 
   const s = status.data;
-  const showSLO = s.planStatus?.phase === "applied" && sloEnabled(plan.data);
+  const removing = isUninstalling(s);
+  const external = s.external;
+  const showSLO = !removing && s.planStatus?.phase === "applied" && sloEnabled(plan.data);
   const openSLO = () => setSloOpen(true);
 
   return (
@@ -93,7 +99,10 @@ export function DeploymentDetail() {
 
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold">{release}</h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-xl font-semibold">{release}</h1>
+            {s.editedInPlace && <Badge variant="muted">Edited outside swiss</Badge>}
+          </div>
           <p className="mt-1 text-sm text-muted-foreground">
             <Badge variant="outline">{namespace}</Badge>{" "}
             {plan.data ? (
@@ -108,11 +117,18 @@ export function DeploymentDetail() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {showSLO && (
-            <Button size="sm" variant="outline" onClick={openSLO}>
-              <Settings2 className="size-4" /> Configure SLO
-            </Button>
-          )}
+          {showSLO &&
+            (external ? (
+              <span title="Not deployed by swiss" className="inline-flex cursor-not-allowed">
+                <Button size="sm" variant="outline" disabled>
+                  <Settings2 className="size-4" /> Configure SLO
+                </Button>
+              </span>
+            ) : (
+              <Button size="sm" variant="outline" onClick={openSLO}>
+                <Settings2 className="size-4" /> Configure SLO
+              </Button>
+            ))}
           {/* Revisions are rows in the log now: an applied revision and the
               run that produced it are one event, and rolling back starts from
               the row that records it. */}
@@ -123,16 +139,24 @@ export function DeploymentDetail() {
               <History className="size-4" /> History &amp; rollback
             </Button>
           </Link>
-          {plan.data && (
-            <Link
-              to={`/upgrade/${encodeURIComponent(namespace)}/${encodeURIComponent(release)}`}
-            >
-              {/* The one action that changes the release, so the one filled button. */}
-              <Button size="sm">
-                <CircleArrowUp className="size-4" /> Upgrade
-              </Button>
-            </Link>
-          )}
+          {plan.data &&
+            (removing || external ? (
+              <span
+                title={removing ? "This release is uninstalling; wait until its pods are gone" : "Not deployed by swiss"}
+                className="inline-flex cursor-not-allowed"
+              >
+                <Button size="sm" disabled>
+                  <CircleArrowUp className="size-4" /> Upgrade
+                </Button>
+              </span>
+            ) : (
+              <Link to={`/upgrade/${encodeURIComponent(namespace)}/${encodeURIComponent(release)}`}>
+                {/* The one action that changes the release, so the one filled button. */}
+                <Button size="sm">
+                  <CircleArrowUp className="size-4" /> Upgrade
+                </Button>
+              </Link>
+            ))}
         </div>
       </div>
 
@@ -159,9 +183,9 @@ export function DeploymentDetail() {
         deployed={plan.data?.layers.catalog}
       />
 
-      <InstallStatus status={s} objects={objects.data?.objects} />
+      <InstallStatus namespace={namespace} release={release} status={s} objects={objects.data?.objects} />
 
-      <ReleaseObjects namespace={namespace} release={release} onConfigureSLO={showSLO ? openSLO : undefined} />
+      <ReleaseObjects namespace={namespace} release={release} onConfigureSLO={showSLO && !external ? openSLO : undefined} />
       <SLODialog
         target={sloOpen && showSLO ? { namespace, release } : null}
         canEdit={!!cluster.data?.allowDeploy}
@@ -185,7 +209,7 @@ export function DeploymentDetail() {
       )}
 
       {cluster.data?.allowDeploy && (
-        <Uninstall namespace={namespace} release={release} exists={s.exists} />
+        <Uninstall namespace={namespace} release={release} exists={s.exists} uninstalling={removing} />
       )}
     </div>
   );
@@ -196,10 +220,11 @@ export function DeploymentDetail() {
 // helm's own status describes the last apply that returned. The track under it
 // adds what the controllers say: a release can be applied with ready pods and
 // still serve nobody, because nothing routed to it.
-function InstallStatus({ status, objects }: { status: Status; objects?: ObjectResult[] }) {
+function InstallStatus({ namespace, release, status, objects }: { namespace: string; release: string; status: Status; objects?: ObjectResult[] }) {
   const p: PlanStatus | undefined = status.planStatus;
+  const autoscale = useAutoscaling(namespace, release).data;
 
-  if (!status.exists && !p) {
+  if (!status.exists && !p && !isUninstalling(status)) {
     return (
       <Card>
         <CardContent className="p-4 text-sm text-muted-foreground">
@@ -213,12 +238,12 @@ function InstallStatus({ status, objects }: { status: Status; objects?: ObjectRe
     appliedStep(status, p),
     podsStep(status),
     routeStep(pick<ModelRouteSpec, ModelRouteStatus>(objects, "ModelRoute")),
-    scalerStep(pick<LLMScalerSpec, LLMScalerStatus>(objects, "LLMScaler")),
+    autoscale?.enabled ? pdScaleStep(autoscale) : scalerStep(pick<LLMScalerSpec, LLMScalerStatus>(objects, "LLMScaler")),
   ];
   const updated = p?.updatedAt ?? p?.startedAt;
   const summary = [
     p?.action,
-    status.exists ? `revision ${status.revision}` : "not installed",
+    isUninstalling(status) ? "uninstalling" : status.exists ? `revision ${status.revision}` : "not installed",
     updated && `updated ${timeAgo(updated)}`,
   ].filter(Boolean);
 
@@ -230,8 +255,17 @@ function InstallStatus({ status, objects }: { status: Status; objects?: ObjectRe
           <p className="mt-1 text-sm text-muted-foreground">{summary.join(" · ")}</p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          {p && <PhaseBadge phase={p.phase} />}
-          {status.helmStatus && <Badge variant="outline">helm {status.helmStatus}</Badge>}
+          {isUninstalling(status) ? (
+            <Badge variant="warning">uninstalling</Badge>
+          ) : (
+            p && <PhaseBadge phase={p.phase} />
+          )}
+          {status.helmStatus && status.helmStatus !== "uninstalling" && <Badge variant="outline">helm {status.helmStatus}</Badge>}
+          {status.backend && (
+            <Badge variant="muted" title={`install method: ${METHODS[status.backend].hint}`}>
+              {METHODS[status.backend].label}
+            </Badge>
+          )}
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -242,6 +276,9 @@ function InstallStatus({ status, objects }: { status: Status; objects?: ObjectRe
         </ol>
 
         {p?.error && <Callout tone="bad">{p.error}</Callout>}
+        {isUninstalling(status) && (
+          <Callout tone="warn">Uninstall has started. This release stays listed until its pods are gone.</Callout>
+        )}
         {p?.phase === "applying" && (
           <Callout tone="warn">
             An apply was started and never recorded a result. It may still be running, or
@@ -292,6 +329,7 @@ interface Step {
 
 function appliedStep(s: Status, p?: PlanStatus): Step {
   const label = "Applied";
+  if (isUninstalling(s)) return { label, state: "wait", detail: "uninstalling" };
   if (p?.phase === "failed" || s.helmStatus === "failed") return { label, state: "bad", detail: "the last apply failed" };
   if (p?.phase === "applying" || s.helmStatus?.startsWith("pending"))
     return { label, state: "wait", detail: s.helmStatus ?? "applying" };
@@ -316,18 +354,39 @@ function routeStep({ result, spec, status }: ReturnType<typeof pick<ModelRouteSp
   return status?.ready ? { label, state: "ok", detail: backends + route } : { label, state: "wait", detail: `not ready · ${backends}` };
 }
 
-function scalerStep({ result, status }: ReturnType<typeof pick<LLMScalerSpec, LLMScalerStatus>>): Step {
+export function scalerStep({ result, status }: ReturnType<typeof pick<LLMScalerSpec, LLMScalerStatus>>): Step {
   const label = "Scaling";
   if (!result) return { label, state: "off", detail: "fixed replicas" };
   if (result.error) return { label, state: "wait", detail: "unreadable" };
   if (result.missing) return { label, state: "bad", detail: "LLMScaler deleted" };
-  const failing = status?.conditions?.find((c) => c.status === "False");
+  const failing = scalerFailing(status?.conditions);
   if (failing) return { label, state: "bad", detail: failing.reason || failing.type };
   const cur = status?.currentReplicas;
   const want = status?.desiredReplicas;
   if (cur === undefined) return { label, state: "wait", detail: "no decision yet" };
-  if (want !== undefined && want !== cur) return { label, state: "wait", detail: `${cur} → ${want} replicas` };
+  if (want !== undefined && want !== cur && !scalerHold(status?.conditions))
+    return { label, state: "wait", detail: `${cur} → ${want} replicas` };
   return { label, state: "ok", detail: `${cur} replica${cur === 1 ? "" : "s"}, steady` };
+}
+
+// A PD release has no LLMScaler: swissd scales its slices, and this is its last pass.
+export function pdScaleStep(st: AutoscaleState): Step {
+  const label = "PD autoscaling";
+  const slices = (n: number) => `${n} slice${n === 1 ? "" : "s"}`;
+  switch (st.outcome) {
+    case undefined:
+      return { label, state: "wait", detail: "not evaluated yet" };
+    case "error":
+      return { label, state: "bad", detail: st.error || "failed" };
+    case "no-decision":
+      return { label, state: "wait", detail: "no decision yet" };
+    case "held":
+      return { label, state: "wait", detail: st.hold ? `${slices(st.current)}, held: ${st.hold}` : `${slices(st.current)}, held` };
+  }
+  if (st.want !== undefined && st.want !== st.current) return { label, state: "wait", detail: `${st.current} → ${slices(st.want)}` };
+  const move = enginesMove(st);
+  if (move) return { label, state: "wait", detail: `${move.cur} → ${move.want} per slice` };
+  return { label, state: "ok", detail: `${slices(st.current)}, steady` };
 }
 
 const STEP_STYLE: Record<StepState, { icon: React.ReactNode; tile: string }> = {
@@ -395,10 +454,12 @@ function Uninstall({
   namespace,
   release,
   exists,
+  uninstalling,
 }: {
   namespace: string;
   release: string;
   exists: boolean;
+  uninstalling: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [typed, setTyped] = useState("");
@@ -426,15 +487,19 @@ function Uninstall({
       <CardHeader>
         <CardTitle className="text-base">Uninstall</CardTitle>
         <p className="text-sm text-muted-foreground">
-          {exists
-            ? "Removes this release from the cluster. Reloading the weights afterwards takes 20–40 minutes."
-            : "There is no live release to remove."}
+          {uninstalling
+            ? "This release is uninstalling; wait until its pods are gone."
+            : exists
+              ? "Removes this release from the cluster. Reloading the weights afterwards takes 20–40 minutes."
+              : "There is no live release to remove."}
         </p>
       </CardHeader>
       <CardContent>
-        <Button variant="destructive" className="w-full" disabled={!exists} onClick={() => setOpen(true)}>
-          <Trash2 className="size-4" /> Uninstall…
-        </Button>
+        <span title={uninstalling ? "This release is uninstalling; wait until its pods are gone" : undefined} className="block">
+          <Button variant="destructive" className="w-full" disabled={!exists || uninstalling} onClick={() => setOpen(true)}>
+            <Trash2 className="size-4" /> Uninstall…
+          </Button>
+        </span>
       </CardContent>
 
       <Dialog
@@ -528,6 +593,7 @@ function sloEnabled(plan?: Plan): boolean {
 }
 
 function PhaseBadge({ phase }: { phase: string }) {
+  if (isUninstalling({ phase })) return <Badge variant="warning">uninstalling</Badge>;
   if (phase === "applied") return <Badge variant="success">applied</Badge>;
   if (phase === "failed") return <Badge variant="destructive">failed</Badge>;
   if (phase === "applying") return <Badge variant="warning">applying</Badge>;

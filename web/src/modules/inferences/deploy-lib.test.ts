@@ -1,14 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { DiffResult, Plan } from "@swiss/lib/api";
-import { chartChoice, defaultServiceId, extraValue, fracOutOfRange, gpuOptions, initialValue, pipelineState, serviceIdError, whatMoves } from "@/modules/inferences/deploy-lib";
+import type { Node } from "@swiss/lib/api";
+import { SECTIONS, bodySizeInvalid, chartChoice, clusterTaints, defaultServiceId, extraValue, fracOutOfRange, initialValue, pickTaints, pickedTaints, pipelineState, serviceIdError, taintToleration, whatMoves } from "@/modules/inferences/deploy-lib";
 
 const diff = (over: Partial<DiffResult>): DiffResult => ({ planHash: "h", changed: true, output: "", revision: 3, exists: true, ...over });
 
-describe("gpuOptions", () => {
-  it("offers the supported products the cluster has, else all supported", () => {
-    expect(gpuOptions(["H100", "A100"], ["A100", "L40"])).toEqual(["A100"]);
-    expect(gpuOptions(["H100"], ["L40"])).toEqual(["H100"]);
-    expect(gpuOptions(undefined, ["L40", "", "A100"])).toEqual(["A100", "L40"]);
+describe("deploy sections", () => {
+  it("keeps SLO and monitoring controls in routing instead of a separate section", () => {
+    expect(SECTIONS).toEqual(["basic", "resources", "routing", "advanced"]);
   });
 });
 
@@ -20,6 +19,14 @@ describe("route values", () => {
     expect(fracOutOfRange("0")).toBe(true);
     expect(fracOutOfRange("1.5")).toBe(true);
     expect(fracOutOfRange("x")).toBe(true);
+  });
+  it("validates max_body_size against the ModelRoute CRD format", () => {
+    for (const valid of ["", "  ", "10m", "64M", "1g", "512k", "1048576"]) {
+      expect(bodySizeInvalid(valid)).toBe(false);
+    }
+    for (const invalid of ["0", "0m", "10mb", "-10m", "12345678m", "abc"]) {
+      expect(bodySizeInvalid(invalid)).toBe(true);
+    }
   });
   it("reads an added setting's value", () => {
     expect(extraValue({ nginxExtras: [{ key: "adaptive_cc_min", value: " 4 " }] }, "adaptive_cc_min")).toBe("4");
@@ -88,5 +95,36 @@ describe("service id", () => {
     expect(defaultServiceId("Qwen3.6-35B-A3B")).toBe("qwen3-6-35b-a3b");
     expect(defaultServiceId("1st.model")).toBe("st-model");
     expect(serviceIdError(defaultServiceId("x".repeat(60) + "-y"))).toBeUndefined();
+  });
+});
+
+describe("cluster taints", () => {
+  const node = (Name: string, Taints?: string[]) => ({ Name, GPUProduct: "", GPUs: 0, Schedulable: true, Ready: true, Taints }) as Node;
+  const nodes = [
+    node("a", ["storage=nof:NoSchedule", "node.kubernetes.io/unschedulable=:NoSchedule"]),
+    node("b", ["storage=nof:NoSchedule", "gpu=:NoExecute"]),
+    node("c"),
+  ];
+
+  it("lists each taint once with its node count, without Kubernetes' own", () => {
+    expect(clusterTaints(nodes).map((c) => [c.taint, c.nodes])).toEqual([
+      ["gpu=:NoExecute", 1],
+      ["storage=nof:NoSchedule", 2],
+    ]);
+  });
+
+  it("matches a taint exactly, and one with no value by Exists", () => {
+    expect(taintToleration("storage=nof:NoSchedule")).toEqual({ key: "storage", operator: "Equal", value: "nof", effect: "NoSchedule" });
+    expect(taintToleration("example.com/gpu=:NoExecute")).toEqual({ key: "example.com/gpu", operator: "Exists", value: "", effect: "NoExecute" });
+    expect(taintToleration("bad")).toBeUndefined();
+  });
+
+  it("adds and removes rows for picked taints, keeping every other row", () => {
+    const offered = clusterTaints(nodes);
+    const own = { key: "custom", operator: "Exists" as const, value: "", effect: "" };
+    const rows = pickTaints([own], offered, ["storage=nof:NoSchedule"]);
+    expect(rows).toEqual([own, { key: "storage", operator: "Equal", value: "nof", effect: "NoSchedule" }]);
+    expect(pickedTaints(rows, offered)).toEqual(["storage=nof:NoSchedule"]);
+    expect(pickTaints(rows, offered, [])).toEqual([own]);
   });
 });

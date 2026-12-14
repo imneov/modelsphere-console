@@ -10,7 +10,7 @@
     "newChat": "New chat",
     "params": "Parameters",
     "model": "Model",
-    "modelsSource": "The deployments in Model Serving; one not ready yet is greyed out with why.",
+    "modelsSource": "Published model services; ones not ready yet are greyed out with why.",
     "sessionHint": "A conversation keeps one X-Session-Id: the gateway pins the whole conversation to one inference instance, so the prefix cache stays warm.",
     "transcript": "Conversation",
     "emptyTitle": "Pick a model to start chatting.",
@@ -18,6 +18,17 @@
     "generating": "Generating…",
     "messages": "{n, plural, one {# message} other {# messages}}",
     "emptyWithModel": "Type a message below to start chatting with {model}."
+  },
+  "auth": {
+    "label": "Credential (/v1)",
+    "session": "Current login session (default)",
+    "paste": "Paste API key…",
+    "keyPlaceholder": "Paste API key (e.g. ms_...)",
+    "namePlaceholder": "Label (optional)",
+    "save": "Save",
+    "remove": "Remove from this browser",
+    "sessionHint": "Calls /v1 with your active login session — no API key required.",
+    "customHint": "Calls /v1 with the selected API key to verify its model scope and metrics; saved only in this browser."
   },
   "composer": {
     "placeholderUser": "Enter to send, Shift+Enter for a new line",
@@ -39,7 +50,9 @@
     "stopped": "Stopped"
   },
   "modelSelect": {
-    "placeholder": "Select a deployment",
+    "placeholder": "Select a model service",
+    "fleetBadge": "Service",
+    "requestedNotReady": "Requested \"{model}\" is not ready or unavailable; switched to an available service.",
     "none": "No model deployed yet",
     "noneReady": "No deployment is ready",
     "noneHint": "No model is deployed yet. Deploy one under Model Serving; it shows up here once ready.",
@@ -48,7 +61,8 @@
     "reason": {
       "noRoute": "no gateway route, cannot be called from here",
       "notPublished": "route {route} is not on the gateway yet",
-      "notServing": "route {route} has no ready instance yet"
+      "notServing": "route {route} has no ready instance yet",
+      "stopped": "service is stopped"
     }
   },
   "params": {
